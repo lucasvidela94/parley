@@ -90,8 +90,6 @@ These are examples. Use one, several, or invent another.
   sends from a shell in the background.
 - **A long turn.** `send_message` blocks. Run a turn that may outlast the client from a shell,
   then `read` and `cancel` as needed.
-- **A live context.** Ask the open session for the part you need, save it, pass it with
-  `--context-file`, then talk through parley. The live tool is optional.
 
 If one voice must edit, give it its own `dir` (a worktree) and `write=true`; the rest stay
 read-only. Two sends to the same participant serialize; different participants run in parallel.
@@ -101,12 +99,10 @@ read-only. Two sends to the same participant serialize; different participants r
 - **A timeout is a failure to answer.** Say the other side did not answer; it is not agreement.
 - **Read the classified failure.** `turn failed (quota)`, `(auth)` or `(trust)` means the turn did
   not happen; read the raw text for the reset date or fix. An unclassified failure may be transient.
-- **Read-only by default.** The default is read-only; `write=true` runs the recipient in its
-  harness's write mode. Pass it only when the change is the point, and say so when reporting. If
-  `participants` shows `not enforced`, that participant can still edit.
-- **Writing needs two switches.** `write=true` on the call and `permission: "write"` for the
-  participant in the config; with a `read_only` participant the flag is ignored and the result
-  carries a notice.
+- **Writing needs two switches.** The default is read-only; `write=true` on the call and
+  `permission: "write"` in the config run the recipient in its harness's write mode. Pass it only
+  when the change is the point, and say so when reporting. If `participants` shows `not enforced`,
+  the harness has no read-only flag and can edit anyway.
 - **Budget.** When the user is short on credits, open with `max_turns`. A killed client leaves the
   provider's turn running and billed.
 - **One turn per participant.** Two concurrent sends to the same participant serialize: the

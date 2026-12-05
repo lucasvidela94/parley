@@ -5,6 +5,13 @@ and versions follow [Semantic Versioning](https://semver.org/) (before 1.0, a mi
 behaviour). Dates are UTC, as GitHub shows them. Issue numbers refer to
 [lucasvidela94/parley](https://github.com/lucasvidela94/parley/issues).
 
+## [Unreleased]
+
+### Changed
+
+- **Tightened the skill.** Removed the duplicated live-context shape (the context section owns it)
+  and merged the two write guardrails. No behavior change.
+
 ## [0.11.1] - 2026-12-05
 
 ### Changed
