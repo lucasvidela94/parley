@@ -5,6 +5,14 @@ and versions follow [Semantic Versioning](https://semver.org/) (before 1.0, a mi
 behaviour). Dates are UTC, as GitHub shows them. Issue numbers refer to
 [lucasvidela94/parley](https://github.com/lucasvidela94/parley/issues).
 
+## [Unreleased]
+
+### Changed
+
+- **Documented the hc live-endpoint spike** (D29). 10 of 10 file replies from a scratch OpenCode,
+  a silent shell refused with `status_mismatch`, delivery-time targeting by session id, and the
+  read-only bypass confirmed. No runtime change: live endpoints stay outside the core.
+
 ## [0.10.0] - 2026-12-05
 
 ### Added

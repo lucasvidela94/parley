@@ -502,6 +502,8 @@ Contributor rules live in [`AGENTS.md`](AGENTS.md). To add a tool or a command, 
   tracker or channel: evidence someone else can check, a falsifier, and who raised it.
 - [`docs/prior-art.md`](docs/prior-art.md) — what already exists and what doesn't.
 - [`docs/origin.md`](docs/origin.md) — origin of the project.
+- [`docs/spikes/2026-12-05-hc-live.md`](docs/spikes/2026-12-05-hc-live.md) — the hc live-endpoint
+  spike and why D29 keeps it outside the core.
 
 ## License
 
