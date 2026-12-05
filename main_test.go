@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"flag"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/lucasvidela94/parley/internal/config"
+	"github.com/lucasvidela94/parley/internal/core"
 )
 
 func TestSetupSkillsOnlyRefreshesTheSkill(t *testing.T) {
@@ -112,6 +116,92 @@ func TestFlagsFirstRefusesAValueFlagWithNoValue(t *testing.T) {
 	if _, err := flagsFirst(fs, []string{"cnv_1", "--note"}); err == nil || !strings.Contains(err.Error(), "needs an argument") {
 		t.Fatalf("%v", err)
 	}
+}
+
+func TestParticipantsJSON(t *testing.T) {
+	participantEnv(t)
+	if _, err := captureStdout(t, func() error {
+		return cmdParticipant([]string{"add", "rev", "--harness", "opencode", "--model", "deepseek/x"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := captureStdout(t, func() error { return cmdParticipants([]string{"--json"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got participantsOutput
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if got.Local.Identity == "" || got.Store == "" {
+		t.Fatalf("missing local identity or store: %+v", got)
+	}
+	var found bool
+	for _, p := range got.Participants {
+		if p["name"] == "rev" {
+			found = p["harness"] == "opencode" && p["model"] == "deepseek/x"
+		}
+	}
+	if !found {
+		t.Fatalf("rev is not in the JSON: %s", out)
+	}
+}
+
+func TestModelsJSON(t *testing.T) {
+	participantEnv(t)
+	if _, err := captureStdout(t, func() error {
+		return cmdParticipant([]string{"add", "quiet", "--harness", "claude", "--model", "claude-opus-5-5"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := captureStdout(t, func() error { return cmdModels([]string{"quiet", "--json"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got core.ModelReport
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if got.Participant != "quiet" || got.Harness != "claude" || got.Configured != "claude-opus-5-5" || got.Source != "" || got.Listing != "" {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestHelpForParticipantsAndModels(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func([]string) error
+	}{
+		{"participants", cmdParticipants},
+		{"models", cmdModels},
+	} {
+		if err := tc.call([]string{"--help"}); !errors.Is(err, flag.ErrHelp) {
+			t.Fatalf("%s --help: %v", tc.name, err)
+		}
+	}
+}
+
+func captureStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	callErr := fn()
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = old
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return string(out), callErr
 }
 
 func participantEnv(t *testing.T) string {

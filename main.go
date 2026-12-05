@@ -54,7 +54,7 @@ func run(args []string) error {
 	case "mcp":
 		return cmdMCP()
 	case "participants":
-		return cmdParticipants()
+		return cmdParticipants(args[1:])
 	case "participant":
 		return cmdParticipant(args[1:])
 	case "send":
@@ -106,12 +106,12 @@ func usage() {
   parley close <id> [--note <text>]
   parley cancel <id>         # stop the turns running in a conversation
   parley list [--limit 20]
-  parley participants
+  parley participants [--json]
   parley participant add <name> --harness <h> [--model <id>] [--arg <flag>]... [--dir <path>] [--permission read_only|write] [--spec <file>]
   parley participant set <name> [same flags] [--no-args] [--no-spec]
   parley participant rm  <name>
   parley session reset <name>
-  parley models <name>       # the models that participant's harness accepts (for "model")
+  parley models <name> [--json]  # the models that participant's harness accepts (for "model")
   parley usage [--since <24h|7d|2026-11-01>] [--json]
                              # messages, failures, cost and tokens by participant and model
   parley update [--check] [--force]
@@ -151,13 +151,44 @@ func cmdMCP() error {
 	return mcp.New(e, version).Serve(ctx, os.Stdin, os.Stdout, os.Stderr)
 }
 
-func cmdParticipants() error {
+type localIdentity struct {
+	Identity      string `json:"identity"`
+	DeclaredModel string `json:"declared_model,omitempty"`
+}
+
+type participantsOutput struct {
+	Local        localIdentity       `json:"local"`
+	Participants []map[string]string `json:"participants"`
+	Store        string              `json:"store"`
+}
+
+func cmdParticipants(args []string) error {
+	fs := flag.NewFlagSet("participants", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "JSON output")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(fs.Output(), "usage: parley participants [--json]")
+		fs.PrintDefaults()
+	}
+	if err := parseFlagsFirst(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return errors.New("usage: parley participants [--json]")
+	}
 	e, err := openEngine()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = e.Shutdown() }()
-	for _, p := range e.Participants(context.Background()) {
+	ctx := context.Background()
+	if *asJSON {
+		return jsonOut(participantsOutput{
+			Local:        localIdentity{Identity: e.Identity(), DeclaredModel: e.DeclaredModel()},
+			Participants: e.Participants(ctx),
+			Store:        e.Config().StorePath(),
+		})
+	}
+	for _, p := range e.Participants(ctx) {
 		fmt.Printf("%-10s %-12s %-34s %s\n", p["name"], p["harness"], modelLabel(p), p["permission"])
 	}
 	fmt.Printf("\nlocal identity: %s\n", e.Identity())
@@ -238,7 +269,7 @@ func cmdParticipantAdd(args []string) error {
 		return err
 	}
 	warnMissingBin(cfg, name)
-	return cmdParticipants()
+	return cmdParticipants(nil)
 }
 
 func cmdParticipantSet(args []string) error {
@@ -283,7 +314,7 @@ func cmdParticipantSet(args []string) error {
 		return err
 	}
 	warnMissingBin(cfg, name)
-	return cmdParticipants()
+	return cmdParticipants(nil)
 }
 
 func cmdParticipantRm(args []string) error {
@@ -306,7 +337,7 @@ func cmdParticipantRm(args []string) error {
 	if err := cfg.Save(); err != nil {
 		return err
 	}
-	return cmdParticipants()
+	return cmdParticipants(nil)
 }
 
 // applyParticipantFlags changes only the fields whose flag was passed, so
@@ -586,8 +617,17 @@ func cmdList(args []string) error {
 }
 
 func cmdModels(args []string) error {
-	if len(args) != 1 {
-		return errors.New("usage: parley models <participant>")
+	fs := flag.NewFlagSet("models", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "JSON output")
+	fs.Usage = func() {
+		_, _ = fmt.Fprintln(fs.Output(), "usage: parley models <participant> [--json]")
+		fs.PrintDefaults()
+	}
+	if err := parseFlagsFirst(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: parley models <participant> [--json]")
 	}
 	e, err := openEngine()
 	if err != nil {
@@ -596,7 +636,14 @@ func cmdModels(args []string) error {
 	defer func() { _ = e.Shutdown() }()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	out, err := e.Models(ctx, args[0])
+	if *asJSON {
+		report, err := e.ModelReport(ctx, fs.Arg(0))
+		if err != nil {
+			return err
+		}
+		return jsonOut(report)
+	}
+	out, err := e.Models(ctx, fs.Arg(0))
 	if err != nil {
 		return err
 	}

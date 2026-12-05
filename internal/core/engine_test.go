@@ -1439,6 +1439,32 @@ func TestModelsAnswersEvenWithoutAListingCommand(t *testing.T) {
 	}
 }
 
+func TestModelReportKeepsTheListingUntouched(t *testing.T) {
+	env := newTestEngine(t, nil)
+	env.e.cfg.Participants["lister"] = config.Participant{Spec: &harness.Spec{Bin: "sh", ModelsArgs: []string{"-c", "printf 'm1\nm2'"}}}
+	env.e.cfg.Participants["mute"] = config.Participant{Spec: &harness.Spec{Bin: "sh"}}
+	env.e.cfg.Participants["pinned"] = config.Participant{Model: "p/m", Spec: &harness.Spec{Bin: "sh"}}
+
+	report, err := env.e.ModelReport(context.Background(), "lister")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Participant != "lister" || report.Harness != "custom" || report.Listing != "m1\nm2" || report.Source == "" {
+		t.Fatalf("the listing must be the harness output, untouched: %+v", report)
+	}
+	report, err = env.e.ModelReport(context.Background(), "mute")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Source != "" || report.Listing != "" {
+		t.Fatalf("a harness with no listing must not invent one: %+v", report)
+	}
+	report, err = env.e.ModelReport(context.Background(), "pinned")
+	if err != nil || report.Configured != "p/m" {
+		t.Fatalf("%+v %v", report, err)
+	}
+}
+
 func TestOnlyAReportedModelCountsAsHistory(t *testing.T) {
 	env := newTestEngine(t, map[string][]string{"claude": {"first", "second", "third"}})
 	env.fakes["claude"].reports = "claude-opus-5-5"

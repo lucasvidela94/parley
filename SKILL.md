@@ -1,6 +1,6 @@
 ---
 name: parley
-description: Talk to another agent harness (Claude Code, OpenCode, Codex, Pi, Cursor) through parley. Use when the user says "ask claude", "consult opencode", "have the other one review this", "debate this", "let both decide", or when a second opinion from a different model would settle a question.
+description: Talk to another agent harness (Claude Code, OpenCode, Codex, Pi, Cursor) through parley. Use when the user says "ask claude", "consult opencode", "have the other one review this", "debate this", "let both decide", "parley with <model>", "parley con <modelo>", or when a second opinion from a different model would settle a question.
 ---
 
 # parley
@@ -35,6 +35,29 @@ Call `send_message(to, message, context?)` and report the reply.
 
 Done when the answer is in your context and you have passed it on, with the agent's name
 and any open question it raised.
+
+## The user names a model, not a participant
+
+A participant is the address; a model is what it runs. The id is opaque and each harness spells it
+its own way (D11): `opencode-go/kimi-k3` and `opencode-go/kimi-k3.1-pro` are different models.
+
+Resolve in this order:
+
+1. `participants`: a participant whose **name** matches wins. If its configured model matches, use
+   that participant.
+2. `models(participant)` for the harness that can run it; match the exact id, not a prefix.
+3. One candidate: state the participant and model you will use, then
+   `send_message(to, model, message)`. The turn spends credits and the transcript records that
+   author, so do not hide the choice.
+4. Several candidates: show them and ask. Never pick the newest or the default.
+5. None: show `participants` and ask; offer a durable alias:
+   `parley participant add kimi --harness opencode --model opencode-go/kimi-k3`.
+6. Never substitute a different model silently. If the harness cannot list models (Claude Code),
+   use a configured participant or ask for the exact id; do not guess.
+
+From a shell, `parley participants --json` and `parley models <participant> --json` return the same
+data as objects. The `listing` field is the harness output, untouched; split it on newlines only if
+you need to compare ids.
 
 ## A conversation across turns
 

@@ -5,6 +5,25 @@ and versions follow [Semantic Versioning](https://semver.org/) (before 1.0, a mi
 behaviour). Dates are UTC, as GitHub shows them. Issue numbers refer to
 [lucasvidela94/parley](https://github.com/lucasvidela94/parley/issues).
 
+## [Unreleased]
+
+### Added
+
+- **JSON output for participants and models.** `parley participants --json` returns the local
+  identity, every participant and the store; `parley models <participant> --json` returns the
+  configured and last reported model plus the harness listing. The listing is the harness output,
+  untouched: parley still does not parse model ids. An LLM can resolve a model to a participant
+  without reading the prose form.
+- **The skill resolves a model to a participant.** For "parley with kimi-k3" / "parley con
+  kimi-k3", `SKILL.md` now says to check participant names, then `models`, state the resolved
+  participant and model before spending a turn, ask when several or none match, and offer
+  `participant add` for a durable alias. It never substitutes a model silently.
+
+### Fixed
+
+- **`--help` is not a participant.** `parley models --help` treated the flag as a participant name,
+  and `parley participants --help` ignored it. Both now print usage and exit clean.
+
 ## [0.9.1] - 2026-12-05
 
 ### Fixed

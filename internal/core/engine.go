@@ -135,43 +135,80 @@ func (e *Engine) Reload() error {
 	return nil
 }
 
+// ModelReport is what `models` knows about one participant. Listing is the
+// harness output untouched: parley never parses model ids (D11).
+type ModelReport struct {
+	Participant    string `json:"participant"`
+	Harness        string `json:"harness"`
+	Configured     string `json:"configured,omitempty"`
+	LastReported   string `json:"last_reported,omitempty"`
+	LastReportedAt string `json:"last_reported_at,omitempty"`
+	Source         string `json:"source,omitempty"`
+	Listing        string `json:"listing,omitempty"`
+}
+
+// Text renders the report for people, in the shape `models` had before --json.
+func (r ModelReport) Text() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "participant %s (harness %s)\n", r.Participant, r.Harness)
+	if r.Configured == "" {
+		b.WriteString("configured model: none; the harness default, which parley does not pin or guess\n")
+	} else {
+		fmt.Fprintf(&b, "configured model: %s\n", r.Configured)
+	}
+	if r.LastReported != "" {
+		fmt.Fprintf(&b, "last reported by the harness: %s on %s (from a turn with no model pinned)\n", r.LastReported, r.LastReportedAt)
+	} else {
+		b.WriteString("last reported by the harness: unknown (none recorded, or this harness does not report it)\n")
+	}
+	b.WriteString("model is opaque: parley passes it through without validation\n")
+	if r.Source == "" {
+		b.WriteString("no listing: this harness has no models command; its own documentation lists the ids\n")
+		return b.String()
+	}
+	fmt.Fprintf(&b, "models from `%s`:\n%s\n", r.Source, r.Listing)
+	return b.String()
+}
+
+// ModelReport answers how to pick a model for a participant. A listing failure
+// is an error: the caller asked for the listing.
+func (e *Engine) ModelReport(ctx context.Context, participant string) (ModelReport, error) {
+	spec, p, err := e.cfg.Spec(participant)
+	if err != nil {
+		return ModelReport{}, err
+	}
+	h := p.Harness
+	if h == "" {
+		h = "custom"
+	}
+	report := ModelReport{Participant: participant, Harness: h, Configured: p.Model}
+	last, at, reported, _ := e.st.LastReportedModel(ctx, participant) // best effort: history, not state
+	if reported {
+		report.LastReported = last
+		report.LastReportedAt = at.UTC().Format("2006-01-02")
+	}
+	if len(spec.ModelsArgs) == 0 {
+		return report, nil
+	}
+	out, err := harness.ListModels(ctx, spec, e.participantDir(participant))
+	if err != nil {
+		return ModelReport{}, err
+	}
+	report.Source = spec.Bin + " " + strings.Join(spec.ModelsArgs, " ")
+	report.Listing = out
+	return report, nil
+}
+
 // Models answers how to pick a model for a participant: the configured one, the
 // last one the harness reported (history, never a guess at the default), and
 // the harness's own listing when the spec has one. A spec without a listing is
 // not an error.
 func (e *Engine) Models(ctx context.Context, participant string) (string, error) {
-	spec, p, err := e.cfg.Spec(participant)
+	report, err := e.ModelReport(ctx, participant)
 	if err != nil {
 		return "", err
 	}
-	last, at, reported, _ := e.st.LastReportedModel(ctx, participant) // best effort: history, not state
-	h := p.Harness
-	if h == "" {
-		h = "custom"
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "participant %s (harness %s)\n", participant, h)
-	if p.Model == "" {
-		b.WriteString("configured model: none; the harness default, which parley does not pin or guess\n")
-	} else {
-		fmt.Fprintf(&b, "configured model: %s\n", p.Model)
-	}
-	if reported {
-		fmt.Fprintf(&b, "last reported by the harness: %s on %s (from a turn with no model pinned)\n", last, at.UTC().Format("2006-01-02"))
-	} else {
-		b.WriteString("last reported by the harness: unknown (none recorded, or this harness does not report it)\n")
-	}
-	b.WriteString("model is opaque: parley passes it through without validation\n")
-	if len(spec.ModelsArgs) == 0 {
-		b.WriteString("no listing: this harness has no models command; its own documentation lists the ids\n")
-		return b.String(), nil
-	}
-	out, err := harness.ListModels(ctx, spec, e.participantDir(participant))
-	if err != nil {
-		return "", err
-	}
-	fmt.Fprintf(&b, "models from `%s %s`:\n%s\n", spec.Bin, strings.Join(spec.ModelsArgs, " "), out)
-	return b.String(), nil
+	return report.Text(), nil
 }
 
 func (e *Engine) Participants(ctx context.Context) []map[string]string {
