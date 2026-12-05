@@ -5,6 +5,21 @@ and versions follow [Semantic Versioning](https://semver.org/) (before 1.0, a mi
 behaviour). Dates are UTC, as GitHub shows them. Issue numbers refer to
 [lucasvidela94/parley](https://github.com/lucasvidela94/parley/issues).
 
+## [Unreleased]
+
+### Added
+
+- **`parley live` dispatcher.** It execs a separately installed `parley-live` adapter
+  (`list`, `check`, `ask`), passes the arguments through and returns its exit code. There is no
+  environment code or store claim in the core; the live session keeps its own permissions. The
+  skill points to it for context that lives in an open hc/herdr session; pass the answer with
+  `--context-file`.
+
+### Changed
+
+- **D29 addendum.** The adapter stays external and is not installed by `parley setup`; parley
+  may ship the thin dispatcher that points at it.
+
 ## [0.11.2] - 2026-12-05
 
 ### Changed

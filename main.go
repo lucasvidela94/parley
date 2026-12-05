@@ -30,13 +30,24 @@ import (
 // version is set at build time with -ldflags "-X main.version=vX.Y.Z".
 var version = "dev"
 
+// exitCode is an error that asks main to exit with a child's status.
+type exitCode int
+
+func (e exitCode) Error() string { return fmt.Sprintf("exit %d", int(e)) }
+
 func main() {
 	// flag.ErrHelp travels up from a `-h` so it exits clean without the
 	// "parley: flag: help requested" noise.
-	if err := run(os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, "parley: "+err.Error())
-		os.Exit(1)
+	err := run(os.Args[1:])
+	if err == nil || errors.Is(err, flag.ErrHelp) {
+		return
 	}
+	var code exitCode
+	if errors.As(err, &code) {
+		os.Exit(int(code))
+	}
+	fmt.Fprintln(os.Stderr, "parley: "+err.Error())
+	os.Exit(1)
 }
 
 func run(args []string) error {
@@ -53,6 +64,8 @@ func run(args []string) error {
 		return nil
 	case "mcp":
 		return cmdMCP()
+	case "live":
+		return cmdLive(args[1:])
 	case "participants":
 		return cmdParticipants(args[1:])
 	case "participant":
@@ -107,6 +120,7 @@ func usage() {
   parley cancel <id>         # stop the turns running in a conversation
   parley list [--limit 20]
   parley participants [--json]
+  parley live <list|check|ask> ...  # ask a live hc/herdr session (needs parley-live; not send)
   parley participant add <name> --harness <h> [--model <id>] [--arg <flag>]... [--dir <path>] [--permission read_only|write] [--spec <file>]
   parley participant set <name> [same flags] [--no-args] [--no-spec]
   parley participant rm  <name>
@@ -123,6 +137,9 @@ func usage() {
 
 send without --in creates an ephemeral one-turn conversation. Without --write
 the recipient runs in its harness's read-only mode (see parley participants).
+parley live asks a session already running in hc or herdr; it needs the separate
+parley-live binary, keeps that session's permissions and does not enforce read-only.
+Use its answer file with --context-file to bring the context into parley.
 Local identity: PARLEY_IDENTITY, declared model: PARLEY_MODEL. Config: parley setup.
 `)
 }
@@ -160,6 +177,34 @@ type participantsOutput struct {
 	Local        localIdentity       `json:"local"`
 	Participants []map[string]string `json:"participants"`
 	Store        string              `json:"store"`
+}
+
+// cmdLive dispatches to the separately installed parley-live adapter. It is a
+// pointer, not a backend: no environment code or store claim lives here.
+func cmdLive(args []string) error {
+	bin := os.Getenv("PARLEY_LIVE_BIN")
+	if bin == "" {
+		found, err := exec.LookPath("parley-live")
+		if err != nil {
+			return errors.New("parley-live is not installed; install github.com/lucasvidela94/parley-live or set PARLEY_LIVE_BIN. `parley send` remains the spawn path; `parley live` asks a live session and does not enforce read-only")
+		}
+		bin = found
+	}
+	ctx, stop := signalContext()
+	defer stop()
+	//nolint:gosec // parley live is a dispatcher: the caller chooses the adapter and its args.
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return exitCode(exit.ExitCode())
+		}
+		return err
+	}
+	return nil
 }
 
 func cmdParticipants(args []string) error {

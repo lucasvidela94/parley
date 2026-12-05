@@ -181,6 +181,45 @@ func TestHelpForParticipantsAndModels(t *testing.T) {
 	}
 }
 
+func TestLiveDispatches(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "parley-live")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf 'args:%s\\n' \"$*\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PARLEY_LIVE_BIN", bin)
+	out, err := captureStdout(t, func() error { return cmdLive([]string{"check", "t1d", "--json"}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "args:check t1d --json") {
+		t.Fatalf("%q", out)
+	}
+}
+
+func TestLivePropagatesExitCode(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "parley-live")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 2\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PARLEY_LIVE_BIN", bin)
+	err := cmdLive(nil)
+	var code exitCode
+	if !errors.As(err, &code) || int(code) != 2 {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestLiveMissingBinary(t *testing.T) {
+	t.Setenv("PARLEY_LIVE_BIN", "")
+	t.Setenv("PATH", t.TempDir())
+	err := cmdLive(nil)
+	if err == nil || !strings.Contains(err.Error(), "not installed") {
+		t.Fatalf("%v", err)
+	}
+}
+
 func TestContextFrom(t *testing.T) {
 	dir := t.TempDir()
 	file := filepath.Join(dir, "handoff.md")

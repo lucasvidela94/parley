@@ -150,6 +150,20 @@ Without `--in` / `conversation_id` the conversation is ephemeral: created, answe
 `--context` and `--context-file` merge; `--context-file -` reads stdin (up to 256 KiB). Neither
 changes the shape of the exchange: parley stores messages, not a required workflow.
 
+To ask a coding agent already running in hc or herdr:
+
+```bash
+parley live list
+parley live check t1d
+parley live ask t1d --question q.md --answer a.md
+```
+
+`parley live` requires the separately installed `parley-live` adapter. It is a dispatcher, not
+`parley send`: the live session keeps its own permissions and parley does not enforce read-only
+on it. Pass the answer file with `--context-file` to bring that context into parley. See
+[D29](docs/decisions.md#d29--a-live-endpoint-adapter-is-external-to-parley) and the
+[hc spike](docs/spikes/2026-12-05-hc-live.md).
+
 `read` pages by whole messages, never by lines, so a turn is never cut in half; the header
 says which window you are looking at (`messages 11–20 of 57`), how many turns were spent and,
 when the harness reports it, the cost. `close` prints the id, the status and the note — the

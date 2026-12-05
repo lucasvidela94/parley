@@ -351,9 +351,13 @@ Orca) hold agents with context that a spawned turn lacks. The review asked wheth
 reach those agents. The answer is a separate layer, not a delivery mode.
 
 Parley stays spawn-sync. No live delivery, no `post`, no daemon, no environment-specific code:
-D1, D2, D6, D7 and D20 hold. An environment adapter, if built, is a tool or skill outside this
-repo, not shipped or installed by `parley setup`, and parley records no delivery claim from it.
-Recommending it does not make it product surface.
+D1, D2, D6, D7 and D20 hold. An environment adapter is a tool outside this repo; `parley setup`
+does not install it, and parley records no delivery claim from it.
+
+**Addendum (2026-12-05):** parley may ship a thin `parley live` dispatcher. It execs an installed
+`parley-live` (or `PARLEY_LIVE_BIN`), passes the arguments through, and returns its exit code. It
+carries no environment code and no store claim. The adapter is still external and separately
+released; the dispatcher is a pointer, not a backend.
 
 The lead risk is read-only. A woken live agent runs with the permissions the human gave that
 session; parley cannot enforce D4. A product integration would have to state that and the human

@@ -23,6 +23,7 @@ parley participants --json
 parley models opencode --json
 parley send --to claude "message"                    # one message, one turn
 parley send --to claude --in cnv_123 "follow-up"     # continue
+parley live ask t1d --question q.md --answer a.md   # live context (needs parley-live)
 parley open --topic "..." --context "..." [--context-file handoff.md] [--max-turns N]
 parley read cnv_123 --tail 4                         # or --offset/--limit
 parley cancel cnv_123
@@ -44,6 +45,15 @@ When the context lives in a live terminal (hc, Rex, Orca, another session), ask 
 for the part you need, save it, and pass the file. Keep the raw screen out; ask for the part that
 matters. The live session runs with the human's permissions; parley's read-only default stops at
 the channel. A live session joins the channel only when it speaks through parley.
+
+If `parley live` is available, it is the short path:
+
+```bash
+parley live ask <target> --question q.md --answer a.md
+```
+
+It dispatches to the external `parley-live`; the live session keeps its own permissions.
+Pass the answer with `--context-file` or as `context`.
 
 ## Models
 
