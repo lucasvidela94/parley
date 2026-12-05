@@ -538,6 +538,8 @@ Contributor rules live in [`AGENTS.md`](AGENTS.md). To add a tool or a command, 
 - [`docs/origin.md`](docs/origin.md) — origin of the project.
 - [`docs/spikes/2026-12-05-hc-live.md`](docs/spikes/2026-12-05-hc-live.md) — the hc live-endpoint
   spike and why D29 keeps it outside the core.
+- [`docs/experiments/2026-12-05-parley-live.md`](docs/experiments/2026-12-05-parley-live.md) —
+  the A/B, safety and herdr-parallel experiments for `parley live`.
 
 ## License
 
