@@ -343,3 +343,49 @@ Code's `usage` fields are per turn; its `total_cost_usd` is not (D27).
 
 The store records questions and replies as the same kind, so the summary says "messages" and states
 that questions from this side are included. Failures are their own kind, so that column is exact.
+
+## D29 — A live-endpoint adapter is external to parley
+**Decided (review, 2026-12-05): design only; no code in parley. D20 stands.** The need is real:
+persistent window environments (hc/herdr-core, Rex, Orca) hold agents with context that a spawned
+turn lacks. The review asked whether parley should reach those agents. The answer is a separate
+layer, not a delivery mode.
+
+Parley stays spawn-sync. No live delivery, no `post`, no daemon, no environment-specific code:
+D1, D2, D6, D7 and D20 hold. An environment adapter, if built, is a tool or skill outside this
+repo, not shipped or installed by `parley setup`, and parley records no delivery claim from it.
+Recommending it does not make it product surface.
+
+The lead risk is read-only. A woken live agent runs with the permissions the human gave that
+session; parley cannot enforce D4. A product integration would have to state that and the human
+would have to accept it. Until then, no.
+
+Identity must be resolved at delivery, never from `HC_TERMINAL_ID`. Measured on 2026-12-05: three
+`parley mcp` processes were children of one `opencode serve --service` and all inherited
+`HC_TERMINAL_ID=t1d`, while the shell that sent was `t1g`; a static endpoint would stamp messages
+with another terminal's address. When it cannot be checked at delivery, record `unknown`. The
+author stays the stable participant; the endpoint is delivery evidence (core id, address, turn,
+raw status, time), never the author.
+
+The reply path, best first: spawn only; file handoff (no core change, authorship unauthenticated);
+`post` (adds a verb beyond `open / send / read / close / list`, and the initiator has to wait or
+poll); importing the peer's session record (reads its private history, against README guarantee 4).
+None makes a live endpoint a synchronous `send`.
+
+If a spike happens, hc comes first: one `Wake(target, pointer)` returning
+`Receipt{delivered: yes/no/unknown, raw status, why not}`; discovery is advisory; delivery kind
+(`typed`, `queued`, `none`, `unknown`) is data; one adapter per environment. Orca's durable mail
+and hc/Rex's typed input are different promises, not one interface split by brand. Rex was not
+verified on the review machine.
+
+A spike would start only after a named, recent case where a spawned `send` failed because the
+context lived only in an open session. Then: hc only, a script outside this repo, a file reply,
+scratch terminals. It must prove targeting with two OpenCode terminals sharing one service and
+after a restart; no unsafe typing, with one occurrence in a shell, dialog or draft ending it;
+a reply without human help in at least 9 of 10 tries; honest receipts where `unknown` is never
+delivered or agreement; and that the permissions of the woken session are known and accepted by
+the human. If targeting or safe typing fails once, the decision stays no.
+
+Evidence for the failure modes: `hc send` waits out a person's draft and refuses a blocked program
+unless forced, but `Terminal.keep` can recover a lost terminal with a shell and `send` presses
+Enter, so a stale endpoint can execute the pointer; the atomicity of `hc send --if` is not
+documented. The pointer must be short, fixed and never the peer's text (D14); never `--force`.
