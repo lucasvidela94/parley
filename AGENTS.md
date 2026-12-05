@@ -23,13 +23,13 @@ make build        # ./parley
 
 ```
 main.go               CLI: flags, usage, setup/probe/update (no business logic)
+skill.go              embeds SKILL.md and installs it in `parley setup`
 internal/mcp          JSON-RPC over stdio; tool schemas and dispatch
 internal/core         conversations, prompt assembly, session selection, guards
 internal/harness      one declarative adapter (Spec) + built-in harness specs
 internal/config       config file, harness detection, spec resolution
 internal/store        SQLite (WAL) for sessions, conversations, messages
 internal/update       GitHub release download, sha256, extraction
-internal/skills       embedded skill installed by `parley setup`
 ```
 
 The seam is `harness.Harness` (one implementation, `CLI`, driven by a `Spec`). A new

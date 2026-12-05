@@ -31,6 +31,21 @@ Others in the same niche: `tofutools/tclaude` (daemon + tmux, 6 harnesses), `cor
 (tmux `send-keys`), `clankercode/c2c` (no license), `dataforxyz/agent-intercom-opencode`
 (AGPL), `Co-Messi/agent-peers-mcp` (lease + ack).
 
+## Live terminal environments (2026-12-05)
+
+These are not messaging channels; they hold the context a spawned turn lacks. The
+[hc spike](spikes/2026-12-05-hc-live.md) is the reference for D29.
+
+| Tool | What it does | Surface | Verified |
+|---|---|---|---|
+| hc (herdr-core 0.1.23) | persistent terminals for agents, with status and machine routing | `ls/get/read/send/keys/wait/events/run`, OSC 7501 | used in the spike |
+| Rex (Superlogical) | terminal and multiplexer driven by agents | `ls/run/wait/send/capture/events`, OSC 7501/7577 | not installed on the review machine |
+| Orca (`orca-ide`) | agent worktrees, terminals and durable mail | `agent list/read/send/wait`, `orchestration send` with `check/reply` | installed; not used for delivery |
+
+D29 keeps any adapter outside parley; `--context-file` is the parley-side handoff. The spike
+report records the 10/10 file replies, the shell refusal, the restart behavior and the read-only
+bypass.
+
 ## What the ecosystem converged on
 
 1. **Broker + durable mailbox** is the dominant architecture. Everyone puts a long-lived

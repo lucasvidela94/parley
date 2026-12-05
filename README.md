@@ -62,6 +62,13 @@ Checked on 2026-10-25 against the binaries installed here:
 - Pi answered `401` inside its JSON stream with exit 0, which the adapter cannot read; its spec
   now uses text mode, where the error goes to stderr with exit 1.
 
+Checked on 2026-12-05 against parley v0.11.2:
+
+- `--context-file` from a file and from stdin, merged with `--context`.
+- `participants --json` and `models <participant> --json`.
+- A fresh OpenCode session loaded the installed skill, opened a conversation with the context,
+  and read it back.
+
 ## Install
 
 Binary from [releases](https://github.com/lucasvidela94/parley/releases):
@@ -467,9 +474,14 @@ OpenCode: `--session`). If the session vanished, parley starts a fresh one inste
 ## Limitations
 
 - OpenCode cannot act as an MCP server (client only); parley drives it through its CLI.
-- Claude Code cannot be injected into an open TUI; parley continues its session by id.
-- No daemon: there is no push into a sleeping session. If that is ever needed, it is a
-  separate layer.
+- parley does not inject into an open TUI; it continues the session by id. A separate terminal
+  layer (hc, Rex, Orca) can reach a live session — the hc spike tested OpenCode — but it keeps
+  the human's permissions and can add a turn.
+  [D29](docs/decisions.md#d29--a-live-endpoint-adapter-is-external-to-parley) and the
+  [hc spike](docs/spikes/2026-12-05-hc-live.md) keep that outside the core; `--context-file` is
+  the parley-side handoff.
+- No daemon: there is no push into a sleeping session. The hc spike is that separate layer; it
+  remains external.
 - One machine only. The store is a local SQLite file in WAL mode, and SQLite says "WAL does
   not work over a network filesystem". Do not put `store` (or `$PARLEY_DATA`) on sshfs/NFS. To consult
   an agent on another machine, run parley there and reach it over `ssh host parley …`, or

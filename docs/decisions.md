@@ -345,10 +345,10 @@ The store records questions and replies as the same kind, so the summary says "m
 that questions from this side are included. Failures are their own kind, so that column is exact.
 
 ## D29 — A live-endpoint adapter is external to parley
-**Decided (review, 2026-12-05): design only; no code in parley. D20 stands.** The need is real:
-persistent window environments (hc/herdr-core, Rex, Orca) hold agents with context that a spawned
-turn lacks. The review asked whether parley should reach those agents. The answer is a separate
-layer, not a delivery mode.
+**Decided (review 2026-12-05; spike run 2026-12-05): the live-endpoint adapter stays outside
+parley. D20 stands.** The need is real: persistent window environments (hc/herdr-core, Rex,
+Orca) hold agents with context that a spawned turn lacks. The review asked whether parley should
+reach those agents. The answer is a separate layer, not a delivery mode.
 
 Parley stays spawn-sync. No live delivery, no `post`, no daemon, no environment-specific code:
 D1, D2, D6, D7 and D20 hold. An environment adapter, if built, is a tool or skill outside this
@@ -371,19 +371,26 @@ The reply path, best first: spawn only; file handoff (no core change, authorship
 poll); importing the peer's session record (reads its private history, against README guarantee 4).
 None makes a live endpoint a synchronous `send`.
 
-If a spike happens, hc comes first: one `Wake(target, pointer)` returning
+The spike ran on hc. It resolved a terminal or an OpenCode session id at delivery, refused a
+shell or a missing status, sent only a short pointer, and got 10/10 file replies from a scratch
+OpenCode; after a kill and recreate, the name resolved to the new address. The gate refused to
+inject while `t1d` was working and delivered only when it was idle. The live `t1d` session
+answered with a plan newer than the spawned `claude-opus` consultation; that delta is the case.
+The read-only bypass was confirmed: the live session kept the human's permissions. See
+[`docs/spikes/2026-12-05-hc-live.md`](spikes/2026-12-05-hc-live.md).
+
+The spike used one `Wake(target, pointer)` returning
 `Receipt{delivered: yes/no/unknown, raw status, why not}`; discovery is advisory; delivery kind
 (`typed`, `queued`, `none`, `unknown`) is data; one adapter per environment. Orca's durable mail
 and hc/Rex's typed input are different promises, not one interface split by brand. Rex was not
 verified on the review machine.
 
-A spike would start only after a named, recent case where a spawned `send` failed because the
-context lived only in an open session. Then: hc only, a script outside this repo, a file reply,
-scratch terminals. It must prove targeting with two OpenCode terminals sharing one service and
-after a restart; no unsafe typing, with one occurrence in a shell, dialog or draft ending it;
-a reply without human help in at least 9 of 10 tries; honest receipts where `unknown` is never
-delivered or agreement; and that the permissions of the woken session are known and accepted by
-the human. If targeting or safe typing fails once, the decision stays no.
+The named case is `cnv_f034f8472ef237f4` plus `t1d`: the spawned consultation required 4.4 KB of
+manual context, while the live session already held the newer "no eval, test in prod" decision.
+It is a manual-context-transfer case, not a failed spawn. It justifies a context handoff through
+the channel (`--context-file`, v0.11.0), not live delivery in the core. The spike proved
+targeting, a silent shell refused with `status_mismatch`, and 10/10 file replies; it did not prove
+atomicity between the check and the typed pointer or a blocked dialog. The decision stays no.
 
 Evidence for the failure modes: `hc send` waits out a person's draft and refuses a blocked program
 unless forced, but `Terminal.keep` can recover a lost terminal with a shell and `send` presses
