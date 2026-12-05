@@ -1,16 +1,14 @@
 ---
 name: parley
-description: Talk to another agent harness (Claude Code, OpenCode, Codex, Pi, Cursor) through parley. Use when the user says "ask claude", "consult opencode", "have the other one review this", "debate this", "let both decide", "parley with <model>", "parley con <modelo>", or when a second opinion from a different model would settle a question.
+description: Carry any exchange to another coding-agent harness — a question, review, challenge, debate, doubt or decision. Use when the user wants another harness or model to answer, review, challenge or decide; "ask claude", "parley with <model>", "parley con <modelo>".
 ---
 
 # parley
 
-parley is a channel. It carries messages between harnesses and stores them. It does not model
-the conversation: no required order, no debate format, no planning phase, no closing ritual, no
-decision protocol. A parley can be a question, a doubt, a correction, a review, a debate, a
-negotiation, a check-in, a provocation, a note, or something that has no name yet. The only
-shared structure is the record: who spoke, what they said, when, and with which model. The shape
-is yours.
+parley is a channel. It carries messages between harnesses and stores them. You choose the shape:
+a question, a doubt, a correction, a review, a debate, a negotiation, a check-in, a provocation,
+a note, or something that has no name yet. The record holds who spoke, what they said, when, and
+with which model. That record is the only shared structure; the exchange is yours.
 
 ## Tools
 
@@ -32,104 +30,90 @@ parley close cnv_123 --note "..."
 parley usage --since 7d
 ```
 
-`close` is optional. A conversation can stay open, receive another message later, or end
-without a note. There is no required completion state.
+`close` is optional: close a conversation when closing helps; otherwise leave it open.
 
-Start with `participants` when the user names an agent you have not used in this session. If the
-name is not there, show the list and ask; never invent one.
+Use a name from `participants`. When the user's name is absent, show the list and ask.
 
-## Context is input, not a script
+## Context is data
 
 Pass a short `context` inline, or a file with `--context-file` (`-` reads stdin); the two merge.
-The file is useful when the context is already written, is long, or comes from an open session.
-It is not a format, and it does not change what kind of exchange this is.
+Use the file when the context is already written, long, or lives in an open session. It is input:
+the shape of the exchange stays yours.
 
-If the context lives in a live terminal (hc, Rex, Orca, another session), ask that environment
-for the part you need, save it, and pass the file. Do not paste the raw screen and do not force
-a summary template. The live session keeps the permissions the human gave it; parley cannot
-enforce read-only on it. A live session is not a participant in parley unless it speaks through
-the channel.
+When the context lives in a live terminal (hc, Rex, Orca, another session), ask that environment
+for the part you need, save it, and pass the file. Keep the raw screen out; ask for the part that
+matters. The live session runs with the human's permissions; parley's read-only default stops at
+the channel. A live session joins the channel only when it speaks through parley.
 
-## The user names a model, not a participant
+## Models
 
 A participant is the address; a model is what it runs. The id is opaque and each harness spells
 it its own way (D11): `opencode-go/kimi-k3` and `opencode-go/kimi-k3.1-pro` are different models.
 
-Resolve it this way:
+Resolve a model the user names:
 
-1. `participants`: a participant whose **name** matches wins. If its configured model matches,
+1. `participants`: a participant whose **name** matches wins; if its configured model matches,
    use that participant.
 2. `models(participant)` for the harness that can run it; match the exact id, not a prefix.
-3. One candidate: state the participant and model you will use, then
-   `send_message(to, model, message)`. The turn spends credits and the transcript records that
-   author, so do not hide the choice.
-4. Several candidates: show them and ask. Never pick the newest or the default.
+3. One candidate: state the participant and model, then `send_message(to, model, message)`. The
+   turn spends credits and the transcript records that author.
+4. Several candidates: show them and ask. Pick from the list.
 5. None: show `participants` and ask; offer a durable alias:
    `parley participant add kimi --harness opencode --model opencode-go/kimi-k3`.
-6. Never substitute a different model silently. If the harness cannot list models (Claude Code),
-   use a configured participant or ask for the exact id; do not guess.
+6. A harness with no listing (Claude Code): use a configured participant or ask for the exact id.
 
-From a shell, `parley participants --json` and `parley models <participant> --json` return the
-same data as objects. The `listing` field is the harness output, untouched; split it on newlines
-only if you need to compare ids.
+A one-off model gets its own harness session; the history still travels in the prompt. For an
+effort tier, pass `effort` only when the harness declares one (Claude Code: low, medium, high,
+xhigh, max); Cursor and OpenCode carry it in the model id.
+
+Two participants on one harness with different models are two voices; keep both in the channel so
+the record shows who spoke. For an independent check, pick a participant whose model differs from
+the author's: `participants` and `models(participant)` show configured and reported models. A
+model marked `(declared)` is the author's own claim (`PARLEY_MODEL`); say it is unverified. When
+neither model is known, say the independence is unknown. `usage` shows failures and cost per
+participant and model.
 
 ## Shapes that have worked
 
-These are examples, not a sequence. Use one, none, or invent another.
+These are examples. Use one, several, or invent another.
 
 - **One message.** `send_message(to, message)` and report the reply.
-- **A thread.** `open_conversation`, then one or more sends; `read_conversation` when you need
-  the record. Close it only if closing is useful.
-- **A correction or a doubt.** Send the part that is wrong or unresolved, with the evidence;
-  ask for the smallest thing that would settle it. It does not have to become a debate.
-- **A review.** Form your own position first, with evidence; ask the other side to attack it.
-  One or two rounds is often enough; more is ping-pong. Write a record with your own tools if
-  the project needs one, in whatever format fits.
+- **A thread.** `open_conversation`, then sends; `read_conversation` when you need the record.
+  Close it when closing helps.
+- **A doubt or a correction.** Send the part that is unresolved or wrong, with evidence; ask for
+  the smallest thing that settles it. A doubt can stay a doubt.
+- **A review.** Form your own position first, with evidence; ask the other side to attack it. One
+  or two rounds is often enough; stop when the disagreement is clear. Write a record with your own
+  tools if the project needs one.
 - **Several voices.** The same question to N participants, then synthesize. Voices may disagree;
-  that is a result, not an average. Over MCP the server answers one call at a time; for real
-  parallelism run the sends from a shell in the background.
-- **A long turn.** `send_message` blocks and the MCP server handles one call at a time. Run a
-  turn that may outlast the client from a shell, then `read` and `cancel` as needed.
-- **A live context.** Ask the open session for the part you need, save it, and pass it with
-  `--context-file`; then talk through parley. The live tool is optional and outside the channel.
+  that is a result. Over MCP the server answers one call at a time; for real parallelism run the
+  sends from a shell in the background.
+- **A long turn.** `send_message` blocks. Run a turn that may outlast the client from a shell,
+  then `read` and `cancel` as needed.
+- **A live context.** Ask the open session for the part you need, save it, pass it with
+  `--context-file`, then talk through parley. The live tool is optional.
 
 If one voice must edit, give it its own `dir` (a worktree) and `write=true`; the rest stay
 read-only. Two sends to the same participant serialize; different participants run in parallel.
 
 ## Guardrails
 
-- **A timeout or an error is not agreement.** Say the other side did not answer.
-- **A classified failure is not a retry.** `turn failed (quota)`, `(auth)` or `(trust)` means
-  the turn did not happen and retrying now spends another turn for nothing; read the raw text
-  for the reset date or the fix. An unclassified failure may be transient.
-- **Read-only by default.** Without `write=true` the recipient runs in its harness's read-only
-  mode. Pass `write=true` only when the change is the point, and say so when reporting. If
+- **A timeout is a failure to answer.** Say the other side did not answer; it is not agreement.
+- **Read the classified failure.** `turn failed (quota)`, `(auth)` or `(trust)` means the turn did
+  not happen; read the raw text for the reset date or fix. An unclassified failure may be transient.
+- **Read-only by default.** The default is read-only; `write=true` runs the recipient in its
+  harness's write mode. Pass it only when the change is the point, and say so when reporting. If
   `participants` shows `not enforced`, that participant can still edit.
-- **A model is a voice, not a brand.** Two participants on the same harness with different
-  `model`s are two voices; never run one out of band and paste its reply. For a one-off model,
-  pass `model` to `send_message`; `models(participant)` reports the configured model, the last
-  one the harness said it ran, and its own listing when it has one. A model different from the
-  participant's gets its own harness session, and the history still travels in the prompt. For
-  an effort tier, pass `effort` only when the harness declares one (Claude Code: low, medium,
-  high, xhigh, max); Cursor and OpenCode carry it in the model id, so use the full id.
-- **An independent check runs on a different model.** When one participant verifies another's
-  work, pick one whose model differs from the author's: `participants` and `models(participant)`
-  show the configured and last reported model of each. The loop guard compares participant
-  names, so two participants on one model pass it and agree with the same blind spots. Model ids
-  are each harness's own spelling (`claude-opus-5-5` and `claude-opus-5-5-high` are one model).
-  A model followed by `(declared)` is the author's own claim (`PARLEY_MODEL`), not something
-  parley saw: it can show the two sides differed, never prove independence. When neither model
-  is pinned or reported, say the check's independence is unknown. `usage` shows failures and
-  cost per participant and model.
 - **Writing needs two switches.** `write=true` on the call and `permission: "write"` for the
   participant in the config; with a `read_only` participant the flag is ignored and the result
   carries a notice.
-- **Budget.** When the user is short on credits, open with `max_turns`. Killing the client does
-  not stop a turn the provider already received.
-- **One turn per participant at a time.** Two concurrent sends to the same participant are
-  serialized: the second waits for the first, inside its own timeout, and then sees its reply.
-  Different participants run in parallel; two that share a directory edit it side by side.
-- **Send pointers, not a dump.** Paths, prior decisions and constraints beat pasted history.
-- **Evidence or open question.** A claim you cannot verify is not a finding.
-- Report to the human what was said, what is still disputed, and where the record lives. A
-  parley does not need a conclusion to be useful.
+- **Budget.** When the user is short on credits, open with `max_turns`. A killed client leaves the
+  provider's turn running and billed.
+- **One turn per participant.** Two concurrent sends to the same participant serialize: the
+  second waits for the first, inside its own timeout, then sees its reply. Different participants
+  run in parallel; two that share a directory edit it side by side.
+- **Send pointers.** Paths, prior decisions and constraints; let the peer read.
+- **Evidence first.** Ground every technical claim in `file:line`, a command, or tool output; state
+  the rest as an open question.
+- **Report the record.** Tell the human what was said, what is still disputed, and where the record
+  lives. A parley can end open and still be useful.

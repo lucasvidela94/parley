@@ -5,6 +5,14 @@ and versions follow [Semantic Versioning](https://semver.org/) (before 1.0, a mi
 behaviour). Dates are UTC, as GitHub shows them. Issue numbers refer to
 [lucasvidela94/parley](https://github.com/lucasvidela94/parley/issues).
 
+## [Unreleased]
+
+### Changed
+
+- **Sharpened the skill for agents.** Positive framing instead of a list of prohibitions, one
+  `Models` section instead of two, a shorter description pointer, and example shapes rather than a
+  sequence. No protocol: the skill leaves the shape to the exchange.
+
 ## [0.11.0] - 2026-12-05
 
 ### Added
