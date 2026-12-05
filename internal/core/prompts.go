@@ -18,6 +18,22 @@ type promptInput struct {
 	conversation store.Conversation
 }
 
+// mergeContext joins the conversation's shared context with the extra context
+// of one send. An ephemeral conversation stores the send's context as both, so
+// identical text is not repeated.
+func mergeContext(shared, extra string) string {
+	shared = strings.TrimSpace(shared)
+	extra = strings.TrimSpace(extra)
+	switch {
+	case shared == "":
+		return extra
+	case extra == "" || extra == shared:
+		return shared
+	default:
+		return shared + "\n\n" + extra
+	}
+}
+
 func renderPrompt(in promptInput) string {
 	mode := "read-only: do not edit files or run commands that mutate state"
 	if !in.readOnly {

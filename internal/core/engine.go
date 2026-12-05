@@ -293,7 +293,7 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (SendResult, error) 
 		dir:          e.participantDir(req.To),
 		readOnly:     e.readOnly(req.To, req.Write),
 		message:      msg,
-		context:      req.Context,
+		context:      mergeContext(conv.Context, req.Context),
 		history:      history,
 		conversation: conv,
 	}

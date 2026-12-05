@@ -209,6 +209,54 @@ func TestConversationFlow(t *testing.T) {
 	}
 }
 
+func TestSendCarriesTheConversationContext(t *testing.T) {
+	tests := []struct {
+		name   string
+		open   string
+		extra  string
+		counts map[string]int
+	}{
+		{
+			name:   "shared context from open reaches the harness",
+			open:   "repo at /tmp/x",
+			counts: map[string]int{"repo at /tmp/x": 1},
+		},
+		{
+			name:   "per-send context is added to the shared one",
+			open:   "repo at /tmp/x",
+			extra:  "the service is Go",
+			counts: map[string]int{"repo at /tmp/x": 1, "the service is Go": 1},
+		},
+		{
+			name:   "ephemeral context is sent once",
+			extra:  "only once",
+			counts: map[string]int{"only once": 1},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newTestEngine(t, map[string][]string{"claude": {"ok"}})
+			req := SendRequest{To: "claude", Message: "which cache?", Context: tt.extra}
+			if tt.open != "" {
+				view, err := env.e.Open(context.Background(), "choose a cache", tt.open, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.ConversationID = view.Conversation.ID
+			}
+			if _, err := env.e.Send(context.Background(), req); err != nil {
+				t.Fatal(err)
+			}
+			prompt := env.fakes["claude"].lastPrompt()
+			for want, n := range tt.counts {
+				if got := strings.Count(prompt, want); got != n {
+					t.Fatalf("prompt has %q %d times, want %d:\n%s", want, got, n, prompt)
+				}
+			}
+		})
+	}
+}
+
 func TestSendErrorIsRecordedAndReturned(t *testing.T) {
 	env := newTestEngine(t, map[string][]string{"claude": {"ERR:timeout"}})
 	res, err := env.e.Send(context.Background(), SendRequest{To: "claude", Message: "q"})

@@ -5,6 +5,16 @@ and versions follow [Semantic Versioning](https://semver.org/) (before 1.0, a mi
 behaviour). Dates are UTC, as GitHub shows them. Issue numbers refer to
 [lucasvidela94/parley](https://github.com/lucasvidela94/parley/issues).
 
+## [Unreleased]
+
+### Fixed
+
+- **The context opened with a conversation reaches the harness.** `open` stored the shared
+  context, but `Send` built the prompt from the per-call context only, so the text never reached
+  the recipient: the review that produced D29 saw a participant answer without it. The prompt now
+  joins the conversation's context with the per-call extra context, and an ephemeral conversation,
+  which stores the same text twice, sends it once.
+
 ## [0.9.0] - 2026-11-18
 
 ### Added
