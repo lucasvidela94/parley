@@ -5,6 +5,26 @@ and versions follow [Semantic Versioning](https://semver.org/) (before 1.0, a mi
 behaviour). Dates are UTC, as GitHub shows them. Issue numbers refer to
 [lucasvidela94/parley](https://github.com/lucasvidela94/parley/issues).
 
+## [Unreleased]
+
+### Added
+
+- **Context from a file.** `open` and `send` take `--context-file <path>` (`-` for stdin, max
+  256 KiB); it merges with `--context` and fails before a turn if the file cannot be read. The
+  conversation stores the shared context, so `read` shows it. A live session's handoff can be
+  passed without re-typing it.
+
+### Changed
+
+- **The skill no longer prescribes a workflow.** `SKILL.md` presents parley as universal
+  communication: a question, doubt, correction, review, debate, negotiation, check-in, or
+  something else. Its patterns are examples, not a sequence; `close` is optional and there is no
+  "done when" gate. Context is input, not a format.
+- **`send` and `open` accept flags after the message or topic**, like the other commands.
+- **The hc spike report records the named case.** The live `t1d` daily review answered with a
+  plan newer than the spawned `claude-opus` consultation; the gap is context version, not
+  transport. `--context-file` is the parley-side fix.
+
 ## [0.10.1] - 2026-12-05
 
 ### Changed

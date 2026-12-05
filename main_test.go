@@ -181,6 +181,75 @@ func TestHelpForParticipantsAndModels(t *testing.T) {
 	}
 }
 
+func TestContextFrom(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "handoff.md")
+	if err := os.WriteFile(file, []byte("  live context\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	big := filepath.Join(dir, "big.md")
+	if err := os.WriteFile(big, bytes.Repeat([]byte("x"), maxContextBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name, inline, path, want, wantErr string
+	}{
+		{"inline only", "a", "", "a", ""},
+		{"file only", "", file, "live context", ""},
+		{"both", "a", file, "a\n\nlive context", ""},
+		{"missing", "", filepath.Join(dir, "nope"), "", "read context file"},
+		{"too large", "", big, "", "too large"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := contextFrom(tt.inline, tt.path)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("%q %v", got, err)
+				}
+				return
+			}
+			if err != nil || got != tt.want {
+				t.Fatalf("%q %v", got, err)
+			}
+		})
+	}
+}
+
+func TestOpenContextFile(t *testing.T) {
+	participantEnv(t)
+	if _, err := captureStdout(t, func() error {
+		return cmdParticipant([]string{"add", "rev", "--harness", "claude"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "handoff.md")
+	if err := os.WriteFile(file, []byte("live context"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := captureStdout(t, func() error {
+		return cmdOpen([]string{"t", "--json", "--context", "inline", "--context-file", file})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var view core.View
+	if err := json.Unmarshal([]byte(out), &view); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if !strings.Contains(view.Conversation.Context, "inline") || !strings.Contains(view.Conversation.Context, "live context") {
+		t.Fatalf("context: %q", view.Conversation.Context)
+	}
+}
+
+func TestSendContextFileStdinConflict(t *testing.T) {
+	participantEnv(t)
+	err := cmdSend([]string{"--to", "claude", "--context-file", "-"})
+	if err == nil || !strings.Contains(err.Error(), "stdin") {
+		t.Fatalf("%v", err)
+	}
+}
+
 func captureStdout(t *testing.T, fn func() error) (string, error) {
 	t.Helper()
 	old := os.Stdout

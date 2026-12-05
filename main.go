@@ -100,8 +100,8 @@ func runMaintenance(args []string) error {
 func usage() {
 	fmt.Print(`parley — a channel between agent harnesses
 
-  parley send --to <name> [--in <id>] [--context <text>] [--write] [--model <id>] [--effort <tier>] [message]
-  parley open --topic <topic> [--context <text>] [--max-turns N]
+  parley send --to <name> [--in <id>] [--context <text>] [--context-file <path>] [--write] [--model <id>] [--effort <tier>] [message]
+  parley open --topic <topic> [--context <text>] [--context-file <path>] [--max-turns N]
   parley read <id> [--tail N | --offset N] [--limit N] [--json]
   parley close <id> [--note <text>]
   parley cancel <id>         # stop the turns running in a conversation
@@ -430,22 +430,62 @@ func warnMissingBin(cfg config.Config, name string) {
 	}
 }
 
+const maxContextBytes = 256 << 10
+
+// contextFrom joins an inline context with a file. Missing or oversized files
+// fail before a turn is spent; "-" reads stdin.
+func contextFrom(inline, path string) (string, error) {
+	if path == "" {
+		return inline, nil
+	}
+	var r io.Reader = os.Stdin
+	if path != "-" {
+		f, err := os.Open(path)
+		if err != nil {
+			return "", fmt.Errorf("read context file: %w", err)
+		}
+		defer func() { _ = f.Close() }()
+		r = f
+	}
+	data, err := io.ReadAll(io.LimitReader(r, maxContextBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read context file: %w", err)
+	}
+	if len(data) > maxContextBytes {
+		return "", fmt.Errorf("context file is too large (max %d KiB)", maxContextBytes>>10)
+	}
+	file := strings.TrimSpace(string(data))
+	inline = strings.TrimSpace(inline)
+	switch {
+	case inline == "":
+		return file, nil
+	case file == "":
+		return inline, nil
+	default:
+		return inline + "\n\n" + file, nil
+	}
+}
+
 func cmdSend(args []string) error {
 	fs := flag.NewFlagSet("send", flag.ContinueOnError)
 	to := fs.String("to", "", "target participant")
 	in := fs.String("in", "", "conversation id to continue")
 	contextStr := fs.String("context", "", "extra context")
+	contextFile := fs.String("context-file", "", "read extra context from this file (- for stdin, max 256 KiB)")
 	write := fs.Bool("write", false, "allow file edits; without it the harness runs in its read-only mode")
 	timeout := fs.Int("timeout", 0, "timeout in seconds")
 	model := fs.String("model", "", "run this call with this model instead of the participant's own (see `parley models`)")
 	effort := fs.String("effort", "", "effort tier for this call, for a harness that declares one (Claude Code: low, medium, high, xhigh, max)")
 	asJSON := fs.Bool("json", false, "JSON output")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsFirst(fs, args); err != nil {
 		return err
 	}
 
 	if *to == "" {
 		return errors.New("missing --to")
+	}
+	if *contextFile == "-" && len(fs.Args()) == 0 {
+		return errors.New("cannot read both the message and --context-file from stdin; pass the message as an argument")
 	}
 	msg := strings.Join(fs.Args(), " ")
 	if msg == "" {
@@ -454,6 +494,10 @@ func cmdSend(args []string) error {
 	}
 	if strings.TrimSpace(msg) == "" {
 		return fmt.Errorf("empty message (--to %s)", *to)
+	}
+	ctxStr, err := contextFrom(*contextStr, *contextFile)
+	if err != nil {
+		return err
 	}
 	e, err := openEngine()
 	if err != nil {
@@ -464,7 +508,7 @@ func cmdSend(args []string) error {
 	ctx, stop := signalContext()
 	defer stop()
 	res, err := e.Send(ctx, core.SendRequest{
-		ConversationID: *in, To: *to, Message: msg, Context: *contextStr, Write: *write, TimeoutS: *timeout, Model: *model, Effort: *effort,
+		ConversationID: *in, To: *to, Message: msg, Context: ctxStr, Write: *write, TimeoutS: *timeout, Model: *model, Effort: *effort,
 	})
 	if err != nil {
 		return err
@@ -486,20 +530,25 @@ func cmdOpen(args []string) error {
 	fs := flag.NewFlagSet("open", flag.ContinueOnError)
 	topic := fs.String("topic", "", "topic")
 	contextStr := fs.String("context", "", "shared context")
+	contextFile := fs.String("context-file", "", "read shared context from this file (- for stdin, max 256 KiB)")
 	maxTurns := fs.Int("max-turns", 0, "refuse sends after this many turns (0 = no limit)")
 	asJSON := fs.Bool("json", false, "JSON output")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsFirst(fs, args); err != nil {
 		return err
 	}
 	if *topic == "" {
 		*topic = strings.Join(fs.Args(), " ")
+	}
+	ctxStr, err := contextFrom(*contextStr, *contextFile)
+	if err != nil {
+		return err
 	}
 	e, err := openEngine()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = e.Shutdown() }()
-	view, err := e.Open(context.Background(), *topic, *contextStr, *maxTurns)
+	view, err := e.Open(context.Background(), *topic, ctxStr, *maxTurns)
 	if err != nil {
 		return err
 	}

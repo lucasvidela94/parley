@@ -105,17 +105,22 @@ close_conversation(id="cnv_…", note="conclusion")
 usage(since="7d")                                  # messages, failures, cost, tokens per participant and model
 ```
 
-Or ask in plain language — the bundled skill knows the workflow:
+Or ask in plain language — the bundled skill knows the channel:
 
 > use the parley skill with claude, review this implementation, and let both of you decide
 > what is best
+
+The skill describes the primitives and a few shapes that have worked; it does not require a
+sequence. A parley can be a question, a review, a doubt, a debate, or an open-ended exchange.
 
 From the shell:
 
 ```bash
 parley send --to claude "does this break the API contract?"
 parley open --topic "cache choice" --context "repo at /src/x" --max-turns 6
+parley open --topic "cache choice" --context-file handoff.md --max-turns 6
 parley send --to opencode --in cnv_123 "and with a restart?"
+parley send --to opencode --in cnv_123 --context-file handoff.md "and with a restart?"
 parley read cnv_123                    # whole transcript
 parley read cnv_123 --tail 4           # last 4 messages
 parley read cnv_123 --offset 10 --limit 10
@@ -135,6 +140,8 @@ parley participant rm reviewer2
 ```
 
 Without `--in` / `conversation_id` the conversation is ephemeral: created, answered, closed.
+`--context` and `--context-file` merge; `--context-file -` reads stdin (up to 256 KiB). Neither
+changes the shape of the exchange: parley stores messages, not a required workflow.
 
 `read` pages by whole messages, never by lines, so a turn is never cut in half; the header
 says which window you are looking at (`messages 11–20 of 57`), how many turns were spent and,
