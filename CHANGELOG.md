@@ -5,6 +5,20 @@ and versions follow [Semantic Versioning](https://semver.org/) (before 1.0, a mi
 behaviour). Dates are UTC, as GitHub shows them. Issue numbers refer to
 [lucasvidela94/parley](https://github.com/lucasvidela94/parley/issues).
 
+## [Unreleased]
+
+### Added
+
+- **`live_list` and `live_ask` MCP tools.** The agent can list hc/herdr endpoints and ask one a
+  question inline. `live_ask` writes the question to a temp file, calls `parley-live`, and returns
+  the answer and receipt. The session keeps its own permissions; the tools are a dispatcher, with
+  no terminal environment code or store claim in the MCP server.
+
+### Changed
+
+- **The skill prefers the live MCP tools.** `live_list`/`live_ask` are the LLM path; `parley live`
+  remains the shell fallback. D29's addendum covers the MCP dispatcher.
+
 ## [0.12.0] - 2026-12-05
 
 ### Added

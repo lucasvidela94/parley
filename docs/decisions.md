@@ -359,6 +359,10 @@ does not install it, and parley records no delivery claim from it.
 carries no environment code and no store claim. The adapter is still external and separately
 released; the dispatcher is a pointer, not a backend.
 
+The MCP tools `live_list` and `live_ask` are the same dispatcher: `live_ask` writes the inline
+question to a temp file, calls the adapter and returns the answer and receipt. No terminal
+environment code runs in the MCP server.
+
 The lead risk is read-only. A woken live agent runs with the permissions the human gave that
 session; parley cannot enforce D4. A product integration would have to state that and the human
 would have to accept it. Until then, no.

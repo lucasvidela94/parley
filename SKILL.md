@@ -12,7 +12,7 @@ with which model. That record is the only shared structure; the exchange is your
 
 ## Tools
 
-MCP server `parley`: `participants`, `open_conversation`, `send_message`,
+MCP server `parley`: `participants`, `live_list`, `live_ask`, `open_conversation`, `send_message`,
 `read_conversation`, `close_conversation`, `list_conversations`, `models`, `usage`.
 
 Same operations from a shell:
@@ -46,14 +46,17 @@ for the part you need, save it, and pass the file. Keep the raw screen out; ask 
 matters. The live session runs with the human's permissions; parley's read-only default stops at
 the channel. A live session joins the channel only when it speaks through parley.
 
-If `parley live` is available, it is the short path:
+If the MCP server exposes `live_list` and `live_ask`, they are the short path:
 
-```bash
-parley live ask <target> --question q.md --answer a.md
+```text
+live_list(env="hc")
+live_ask(target="t1d", question="Handoff en 3 bullets: estado, bloqueante, próximo paso.")
 ```
 
-It dispatches to the external `parley-live`; the live session keeps its own permissions.
-Pass the answer with `--context-file` or as `context`.
+`live_ask` takes the question inline, writes it to a temp file, sends a short pointer and
+returns the answer. Pass that answer as `context` to `open_conversation` or `send_message`.
+The live session keeps its own permissions; this does not enforce read-only. The shell
+fallback is `parley live ask <target> --question q.md --answer a.md`.
 
 ## Models
 

@@ -52,6 +52,38 @@ func newEngineWith(t *testing.T, h harness.Harness) *core.Engine {
 	return e
 }
 
+func TestLiveTools(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "parley-live")
+	script := `#!/bin/sh
+case "$1" in
+list)
+  printf '[{"environment":"hc","address":"t1","agent":"opencode","status":"idle"}]\n' ;;
+ask)
+  answer=""; prev=""
+  for a in "$@"; do
+    [ "$prev" = "--answer" ] && answer="$a"
+    prev="$a"
+  done
+  [ -n "$answer" ] && printf 'OK\n' > "$answer"
+  printf '{"target":"t1","environment":"hc","delivered":"yes","decision":"eligible","reply":true,"body":"OK","elapsed_ms":42}\n' ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PARLEY_LIVE_BIN", bin)
+	s := New(newEngine(t), "test")
+	out, err := s.dispatch(context.Background(), "live_list", map[string]any{"env": "hc"})
+	if err != nil || !strings.Contains(out, "t1") {
+		t.Fatalf("%q %v", out, err)
+	}
+	out, err = s.dispatch(context.Background(), "live_ask", map[string]any{"target": "t1", "question": "q"})
+	if err != nil || !strings.Contains(out, "OK") || !strings.Contains(out, "delivered yes") {
+		t.Fatalf("%q %v", out, err)
+	}
+}
+
 func TestServe(t *testing.T) {
 	e := newEngine(t)
 	in := strings.Join([]string{
@@ -96,7 +128,7 @@ func TestServe(t *testing.T) {
 	for _, tool := range list.Result.Tools {
 		names[tool.Name] = true
 	}
-	for _, want := range []string{"participants", "open_conversation", "send_message", "read_conversation", "close_conversation", "usage"} {
+	for _, want := range []string{"participants", "open_conversation", "send_message", "read_conversation", "close_conversation", "usage", "live_list", "live_ask"} {
 		if !names[want] {
 			t.Fatalf("missing tool %q in %v", want, names)
 		}

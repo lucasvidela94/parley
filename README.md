@@ -104,6 +104,8 @@ From any agent with the MCP server registered:
 
 ```
 participants()                                    # who is available
+live_list(env="hc")                               # coding agents already running in hc/herdr
+live_ask(target="t1d", question="...")             # ask a live session; returns the answer
 send_message(to="claude", message="...")          # ephemeral: one turn
 open_conversation(topic="...", context="...", max_turns=6)   # multi-turn, optional cap
 send_message(to="claude", conversation_id="cnv_…", message="...")
@@ -158,10 +160,12 @@ parley live check t1d
 parley live ask t1d --question q.md --answer a.md
 ```
 
-`parley live` requires the separately installed
-[`parley-live`](https://github.com/lucasvidela94/parley-live) adapter. It is a dispatcher, not
-`parley send`: the live session keeps its own permissions and parley does not enforce read-only
-on it. Pass the answer file with `--context-file` to bring that context into parley. See
+The MCP server exposes the same as `live_list` and `live_ask`; `live_ask` takes the question
+inline, writes it to a temp file and returns the answer. The shell form requires the separately
+installed [`parley-live`](https://github.com/lucasvidela94/parley-live) adapter. It is a
+dispatcher, not `parley send`: the live session keeps its own permissions and parley does not
+enforce read-only on it. Pass the answer as `context` to `open_conversation`/`send_message`, or
+its file with `--context-file`, to bring that context into parley. See
 [D29](docs/decisions.md#d29--a-live-endpoint-adapter-is-external-to-parley) and the
 [hc spike](docs/spikes/2026-12-05-hc-live.md).
 

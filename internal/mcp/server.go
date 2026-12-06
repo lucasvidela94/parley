@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/lucasvidela94/parley/internal/core"
+	"github.com/lucasvidela94/parley/internal/live"
 )
 
 type Server struct {
@@ -107,11 +108,17 @@ func (s *Server) call(ctx context.Context, raw json.RawMessage) response {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return response{Error: &rpcError{Code: -32602, Message: "invalid params"}}
 	}
-	// The server outlives config edits: pick them up before every call.
-	err := s.e.Reload()
+	// The server outlives config edits: pick them up before every call. The live
+	// tools do not use the engine, so a broken config must not hide them.
+	var err error
 	var text string
-	if err == nil {
+	if strings.HasPrefix(p.Name, "live_") {
 		text, err = s.dispatch(ctx, p.Name, p.Arguments)
+	} else {
+		err = s.e.Reload()
+		if err == nil {
+			text, err = s.dispatch(ctx, p.Name, p.Arguments)
+		}
 	}
 	if err != nil {
 		return response{Result: map[string]any{
@@ -170,7 +177,11 @@ func (s *Server) participantsText(ctx context.Context) string {
 	return "Local identity: " + local + "\nParticipants:\n" + strings.Join(lines, "\n")
 }
 
+//nolint:cyclop // one case per MCP tool; the switch is the tool table.
 func (s *Server) dispatch(ctx context.Context, name string, a map[string]any) (string, error) {
+	if strings.HasPrefix(name, "live_") {
+		return s.dispatchLive(ctx, name, a)
+	}
 	switch name {
 	case "participants":
 		return s.participantsText(ctx), nil
@@ -234,12 +245,77 @@ func (s *Server) dispatch(ctx context.Context, name string, a map[string]any) (s
 	return "", fmt.Errorf("unknown tool: %s", name)
 }
 
+func (s *Server) dispatchLive(ctx context.Context, name string, a map[string]any) (string, error) {
+	switch name {
+	case "live_list":
+		return live.List(ctx, str(a, "env"), str(a, "session"))
+	case "live_ask":
+		receipt, err := live.Ask(ctx, live.AskRequest{
+			Target:   str(a, "target"),
+			Question: str(a, "question"),
+			Env:      str(a, "env"),
+			Session:  str(a, "session"),
+			TimeoutS: integer(a, "timeout_s"),
+		})
+		if err != nil {
+			return "", err
+		}
+		return liveText(receipt), nil
+	default:
+		return "", fmt.Errorf("unknown tool: %s", name)
+	}
+}
+
+func liveText(r live.Receipt) string {
+	if r.Reply {
+		meta := fmt.Sprintf("live: %s %s · delivered %s · %d ms", r.Environment, r.Target, r.Delivered, r.ElapsedMS)
+		if r.Answer != "" {
+			meta += " · answer " + r.Answer
+		}
+		if r.Warning != "" {
+			meta += "\nwarning: " + r.Warning
+		}
+		return r.Body + "\n\n(" + meta + ")"
+	}
+	return fmt.Sprintf("live ask did not return an answer: %s (decision=%s, delivered=%s)", r.Why, r.Decision, r.Delivered)
+}
+
 func tools() []any {
 	return []any{
 		map[string]any{
 			"name":        "participants",
 			"description": "List the agents connected through parley: harness, model and permission.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		map[string]any{
+			"name": "live_list",
+			"description": "List coding agents already running in hc or herdr: environment, address, agent, status and sessions. " +
+				"Read-only; use it before live_ask.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"env":     map[string]any{"type": "string", "enum": []string{"hc", "herdr"}, "description": "Environment (default hc)"},
+					"session": map[string]any{"type": "string", "description": "Named herdr session"},
+				},
+			},
+		},
+		map[string]any{
+			"name": "live_ask",
+			"description": "Ask a coding agent already running in hc or herdr a question, inline. It writes the question to a temp file, " +
+				"sends a short pointer, waits for an answer file and returns the answer. The live session keeps its own permissions; " +
+				"this does not enforce read-only and may interrupt a human. It refuses working, blocked and shell targets. " +
+				"Use it when the context lives in an open session; pass the answer as context to open_conversation or send_message.",
+			"inputSchema": map[string]any{
+				"type":     "object",
+				"required": []string{"target", "question"},
+				"properties": map[string]any{
+					"target":    map[string]any{"type": "string", "description": "hc terminal/session or herdr agent/pane/session"},
+					"question":  map[string]any{"type": "string", "description": "The question or handoff the live agent must read"},
+					"env":       map[string]any{"type": "string", "enum": []string{"hc", "herdr"}, "description": "Environment (default hc)"},
+					"session":   map[string]any{"type": "string", "description": "Named herdr session"},
+					"timeout_s": map[string]any{"type": "integer", "description": "Seconds to wait for the answer (default 120)"},
+				},
+			},
 		},
 		map[string]any{
 			"name": "open_conversation",
