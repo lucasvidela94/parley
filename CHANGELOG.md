@@ -5,7 +5,7 @@ and versions follow [Semantic Versioning](https://semver.org/) (before 1.0, a mi
 behaviour). Dates are UTC, as GitHub shows them. Issue numbers refer to
 [lucasvidela94/parley](https://github.com/lucasvidela94/parley/issues).
 
-## [Unreleased]
+## [0.13.0] - 2026-12-05
 
 ### Added
 
@@ -447,6 +447,7 @@ First release.
 - A usage skill for agent-to-agent workflows, installed by `parley setup`.
 - Self-update from GitHub releases with sha256 verification.
 
+[0.13.0]: https://github.com/lucasvidela94/parley/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/lucasvidela94/parley/compare/v0.11.2...v0.12.0
 [0.11.2]: https://github.com/lucasvidela94/parley/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/lucasvidela94/parley/compare/v0.11.0...v0.11.1
