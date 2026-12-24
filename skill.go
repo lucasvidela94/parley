@@ -19,7 +19,7 @@ var skillMarkdown []byte
 func installSkillFiles() map[string]error {
 	home, _ := os.UserHomeDir()
 	dirs := map[string]string{
-		"opencode": filepath.Join(home, ".config", "opencode", "skills"),
+		"opencode": filepath.Join(filepath.Dir(opencodeConfigPath()), "skills"),
 		"claude":   filepath.Join(home, ".claude", "skills"),
 		"agents":   filepath.Join(home, ".agents", "skills"),
 	}

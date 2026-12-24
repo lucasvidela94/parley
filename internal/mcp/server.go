@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lucasvidela94/parley/internal/core"
 	"github.com/lucasvidela94/parley/internal/live"
+	"github.com/lucasvidela94/parley/internal/store"
 )
 
 type Server struct {
@@ -40,15 +43,52 @@ type rpcError struct {
 }
 
 // Serve reads newline-delimited JSON-RPC from in and answers on out. Logs go to
-// logw; stdout is protocol only.
+// logw; stdout is protocol only. Requests run concurrently so ping and cancel
+// work while a turn is in flight; writes are serialized.
+//
+//nolint:cyclop // one branch per MCP request kind.
 func (s *Server) Serve(ctx context.Context, in io.Reader, out, logw io.Writer) error {
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	enc := json.NewEncoder(out)
 	enc.SetEscapeHTML(false)
 
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+	var writeMu sync.Mutex
+	var mu sync.Mutex
+	inflight := map[string]*inflightCall{}
+	var wg sync.WaitGroup
+	lines := make(chan string)
+	scanErr := make(chan error, 1)
+	go func() {
+		for sc.Scan() {
+			select {
+			case lines <- sc.Text():
+			case <-ctx.Done():
+				scanErr <- ctx.Err()
+				close(lines)
+				return
+			}
+		}
+		scanErr <- sc.Err()
+		close(lines)
+	}()
+
+	var loopErr error
+loop:
+	for {
+		var line string
+		var ok bool
+		select {
+		case <-ctx.Done():
+			loopErr = ctx.Err()
+			break loop
+		case line, ok = <-lines:
+			if !ok {
+				loopErr = <-scanErr
+				break loop
+			}
+		}
+		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
@@ -58,16 +98,107 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out, logw io.Writer) e
 			continue
 		}
 		if len(req.ID) == 0 {
-			continue // notification
+			if req.Method == "notifications/cancelled" {
+				var p struct {
+					RequestID json.RawMessage `json:"requestId"`
+				}
+				if json.Unmarshal(req.Params, &p) == nil {
+					key := canonicalID(p.RequestID)
+					mu.Lock()
+					call := inflight[key]
+					if call != nil {
+						call.cancelled = true
+						call.cancel()
+					}
+					mu.Unlock()
+				}
+			}
+			continue
 		}
-		resp := s.handle(ctx, req)
-		resp.JSONRPC = "2.0"
-		resp.ID = req.ID
-		if err := enc.Encode(resp); err != nil {
-			return err
-		}
+		key := canonicalID(req.ID)
+		reqCtx, cancel := context.WithCancel(ctx)
+		call := &inflightCall{cancel: cancel}
+		mu.Lock()
+		inflight[key] = call
+		mu.Unlock()
+		wg.Add(1)
+		go func(req request, reqCtx context.Context, key string, call *inflightCall) {
+			defer wg.Done()
+			defer call.cancel()
+			resp := s.handle(reqCtx, req)
+			mu.Lock()
+			if inflight[key] == call {
+				delete(inflight, key)
+			}
+			cancelled := call.cancelled
+			mu.Unlock()
+			if cancelled {
+				return
+			}
+			resp.JSONRPC = "2.0"
+			resp.ID = req.ID
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			_ = enc.Encode(resp)
+		}(req, reqCtx, key, call)
 	}
-	return sc.Err()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	if ctx.Err() == nil {
+		select {
+		case <-done:
+		case <-time.After(150 * time.Millisecond):
+			mu.Lock()
+			for _, call := range inflight {
+				call.cancelled = true
+				call.cancel()
+			}
+			mu.Unlock()
+			<-done
+		}
+	} else {
+		mu.Lock()
+		for _, call := range inflight {
+			call.cancelled = true
+			call.cancel()
+		}
+		mu.Unlock()
+		<-done
+	}
+	return loopErr
+}
+
+type inflightCall struct {
+	cancel    context.CancelFunc
+	cancelled bool
+}
+
+func canonicalID(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return ""
+	}
+	var v any
+	if json.Unmarshal([]byte(trimmed), &v) != nil {
+		return trimmed
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return trimmed
+	}
+	return string(out)
+}
+
+const supportedProtocolVersion = "2025-06-18"
+
+var protocolVersions = map[string]bool{
+	"2024-11-05": true,
+	"2025-03-26": true,
+	"2025-06-18": true,
 }
 
 func (s *Server) handle(ctx context.Context, req request) response {
@@ -77,8 +208,8 @@ func (s *Server) handle(ctx context.Context, req request) response {
 			ProtocolVersion string `json:"protocolVersion"`
 		}
 		_ = json.Unmarshal(req.Params, &p)
-		if p.ProtocolVersion == "" {
-			p.ProtocolVersion = "2025-06-18"
+		if !protocolVersions[p.ProtocolVersion] {
+			p.ProtocolVersion = supportedProtocolVersion
 		}
 		return response{Result: map[string]any{
 			"protocolVersion": p.ProtocolVersion,
@@ -88,7 +219,7 @@ func (s *Server) handle(ctx context.Context, req request) response {
 	case "ping":
 		return response{Result: map[string]any{}}
 	case "tools/list":
-		return response{Result: map[string]any{"tools": tools()}}
+		return response{Result: map[string]any{"tools": s.tools()}}
 	case "resources/list":
 		return response{Result: map[string]any{"resources": []any{}}}
 	case "prompts/list":
@@ -108,6 +239,9 @@ func (s *Server) call(ctx context.Context, raw json.RawMessage) response {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return response{Error: &rpcError{Code: -32602, Message: "invalid params"}}
 	}
+	if err := validateToolArgs(p.Name, p.Arguments); err != nil {
+		return toolError(err)
+	}
 	// The server outlives config edits: pick them up before every call. The live
 	// tools do not use the engine, so a broken config must not hide them.
 	var err error
@@ -121,14 +255,73 @@ func (s *Server) call(ctx context.Context, raw json.RawMessage) response {
 		}
 	}
 	if err != nil {
-		return response{Result: map[string]any{
-			"content": []any{map[string]any{"type": "text", "text": err.Error()}},
-			"isError": true,
-		}}
+		return toolError(err)
 	}
 	return response{Result: map[string]any{
 		"content": []any{map[string]any{"type": "text", "text": text}},
 	}}
+}
+
+func toolError(err error) response {
+	return response{Result: map[string]any{
+		"content": []any{map[string]any{"type": "text", "text": err.Error()}},
+		"isError": true,
+	}}
+}
+
+var toolArgs = map[string]struct {
+	types    map[string]string
+	required []string
+}{
+	"participants": {types: map[string]string{}},
+	"live_list":    {types: map[string]string{"env": "string", "session": "string"}},
+	"live_ask": {types: map[string]string{"target": "string", "question": "string", "env": "string", "session": "string", "timeout_s": "integer"},
+		required: []string{"target", "question"}},
+	"open_conversation": {types: map[string]string{"topic": "string", "context": "string", "max_turns": "integer"}, required: []string{"topic"}},
+	"send_message": {types: map[string]string{"to": "string", "message": "string", "conversation_id": "string", "context": "string",
+		"write": "boolean", "timeout_s": "integer", "model": "string", "effort": "string"}, required: []string{"to", "message"}},
+	"models":             {types: map[string]string{"participant": "string"}, required: []string{"participant"}},
+	"usage":              {types: map[string]string{"since": "string"}},
+	"read_conversation":  {types: map[string]string{"id": "string", "offset": "integer", "limit": "integer", "tail": "integer"}, required: []string{"id"}},
+	"close_conversation": {types: map[string]string{"id": "string", "note": "string"}, required: []string{"id"}},
+	"list_conversations": {types: map[string]string{"dir": "string", "limit": "integer", "all": "boolean"}},
+}
+
+func validateToolArgs(name string, args map[string]any) error {
+	schema, known := toolArgs[name]
+	if !known {
+		return nil
+	}
+	for key, value := range args {
+		want, ok := schema.types[key]
+		if !ok {
+			return fmt.Errorf("%s: unknown argument %q", name, key)
+		}
+		if value == nil {
+			continue
+		}
+		switch want {
+		case "string":
+			if _, ok := value.(string); !ok {
+				return fmt.Errorf("%s: argument %q must be a string", name, key)
+			}
+		case "boolean":
+			if _, ok := value.(bool); !ok {
+				return fmt.Errorf("%s: argument %q must be a boolean", name, key)
+			}
+		case "integer":
+			n, ok := value.(float64)
+			if !ok || math.Trunc(n) != n {
+				return fmt.Errorf("%s: argument %q must be an integer", name, key)
+			}
+		}
+	}
+	for _, key := range schema.required {
+		if v, ok := args[key]; !ok || v == nil {
+			return fmt.Errorf("%s: missing required argument %q", name, key)
+		}
+	}
+	return nil
 }
 
 func (s *Server) send(ctx context.Context, a map[string]any) (string, error) {
@@ -229,7 +422,13 @@ func (s *Server) dispatch(ctx context.Context, name string, a map[string]any) (s
 		return view.CloseSummary(), nil
 
 	case "list_conversations":
-		list, err := s.e.List(ctx, str(a, "dir"), integer(a, "limit"))
+		var list []store.Conversation
+		var err error
+		if boolean(a, "all") {
+			list, err = s.e.ListAll(ctx, integer(a, "limit"))
+		} else {
+			list, err = s.e.List(ctx, str(a, "dir"), integer(a, "limit"))
+		}
 		if err != nil {
 			return "", err
 		}
@@ -280,7 +479,24 @@ func liveText(r live.Receipt) string {
 	return fmt.Sprintf("live ask did not return an answer: %s (decision=%s, delivered=%s)", r.Why, r.Decision, r.Delivered)
 }
 
-func tools() []any {
+func (s *Server) tools() []any {
+	list := toolList()
+	if live.Available() {
+		return list
+	}
+	out := make([]any, 0, len(list))
+	for _, t := range list {
+		m, _ := t.(map[string]any)
+		name, _ := m["name"].(string)
+		if strings.HasPrefix(name, "live_") {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+func toolList() []any {
 	return []any{
 		map[string]any{
 			"name":        "participants",
@@ -405,12 +621,13 @@ func tools() []any {
 		},
 		map[string]any{
 			"name":        "list_conversations",
-			"description": "List recent conversations for this directory.",
+			"description": "List recent conversations for this directory, or every directory with all=true.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"dir":   map[string]any{"type": "string"},
 					"limit": map[string]any{"type": "integer"},
+					"all":   map[string]any{"type": "boolean"},
 				},
 			},
 		},

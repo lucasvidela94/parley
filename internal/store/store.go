@@ -32,6 +32,7 @@ type Message struct {
 	ID             string  `json:"id"`
 	ConversationID string  `json:"conversation_id"`
 	Author         string  `json:"author"`
+	Role           string  `json:"role,omitempty"`
 	Kind           string  `json:"kind"`                   // message | note | error
 	Model          string  `json:"model,omitempty"`        // configured, per-call, or reported: see ModelSource
 	ModelSource    string  `json:"model_source,omitempty"` // configured | override | reported | declared | "" (declared: the author named it, not the harness)
@@ -61,8 +62,43 @@ type RunningTurn struct {
 
 type Store struct{ db *sql.DB }
 
+func isDefaultStoreDir(dir string) bool {
+	base := os.Getenv("XDG_DATA_HOME")
+	if base == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return false
+		}
+		base = filepath.Join(home, ".local", "share")
+	}
+	return filepath.Clean(dir) == filepath.Join(base, "parley")
+}
+
 func Open(path string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+	dir := filepath.Dir(path)
+	_, statErr := os.Stat(dir)
+	created := os.IsNotExist(statErr)
+	if statErr != nil && !created {
+		return nil, statErr
+	}
+	if created {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
+	}
+	if created || isDefaultStoreDir(dir) {
+		if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // the private state directory must be traversable/owned only by the user
+			return nil, err
+		}
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := file.Close(); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(path, 0o600); err != nil { //nolint:gosec // transcripts are private even when the parent directory is shared
 		return nil, err
 	}
 	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
@@ -75,6 +111,11 @@ func Open(path string) (*Store, error) {
 	if err := s.migrate(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+	for _, name := range []string{path, path + "-wal", path + "-shm"} {
+		if err := os.Chmod(name, 0o600); err != nil && !os.IsNotExist(err) { //nolint:gosec // SQLite side files can hold recent transcript text
+			return nil, err
+		}
 	}
 	return s, nil
 }
@@ -103,6 +144,7 @@ CREATE TABLE IF NOT EXISTS messages (
   id              TEXT PRIMARY KEY,
   conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
   author          TEXT NOT NULL,
+  role            TEXT NOT NULL DEFAULT '',
   kind            TEXT NOT NULL,
   body            TEXT NOT NULL,
   cost_usd        REAL NOT NULL DEFAULT 0,
@@ -141,27 +183,66 @@ CREATE TABLE IF NOT EXISTS session_costs (
 		{"messages", "cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"},
 		{"messages", "cache_write_tokens", "INTEGER NOT NULL DEFAULT 0"},
 	} {
-		if err := s.addColumn(ctx, c.table, c.column, c.decl); err != nil {
+		if _, err := s.addColumn(ctx, c.table, c.column, c.decl); err != nil {
 			return err
 		}
 	}
-	return nil
+	return s.migrateRoles(ctx)
 }
 
-func (s *Store) addColumn(ctx context.Context, table, column, decl string) error {
-	var n int
-	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, table, column).Scan(&n); err != nil {
+func (s *Store) migrateRoles(ctx context.Context) error {
+	var version int
+	if err := s.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		return err
 	}
-	if n > 0 {
+	if version >= 2 {
 		return nil
+	}
+	if _, err := s.addColumn(ctx, "messages", "role", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, q := range []string{
+		`UPDATE messages SET role='reply' WHERE role='' AND (
+			kind='error' OR cost_usd>0 OR input_tokens>0 OR output_tokens>0
+			OR cache_read_tokens>0 OR cache_write_tokens>0
+			OR model_source IN ('configured','override','reported'))`,
+		`UPDATE messages SET role='question' WHERE role='' AND model_source='declared'`,
+		`UPDATE messages SET role='question' WHERE role='' AND kind='message'
+			AND author = (SELECT m2.author FROM messages m2
+				WHERE m2.conversation_id = messages.conversation_id
+				ORDER BY julianday(m2.created_at), m2.rowid LIMIT 1)
+			AND (SELECT COUNT(DISTINCT m3.author) FROM messages m3
+				WHERE m3.conversation_id = messages.conversation_id) >= 2`,
+	} {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 2`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) addColumn(ctx context.Context, table, column, decl string) (bool, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, table, column).Scan(&n); err != nil {
+		return false, err
+	}
+	if n > 0 {
+		return false, nil
 	}
 	// table, column and decl are constants from migrate, never input.
 	_, err := s.db.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN `+column+` `+decl)
 	if err != nil && strings.Contains(err.Error(), "duplicate column name") {
-		return nil // another process opening the same store migrated it first
+		return false, nil // another process opening the same store migrated it first
 	}
-	return err
+	return err == nil, err
 }
 
 func (s *Store) Session(ctx context.Context, participant, dir string) (string, bool, error) {
@@ -243,8 +324,8 @@ func (s *Store) AddMessage(ctx context.Context, m Message) error {
 	if m.CreatedAt.IsZero() {
 		m.CreatedAt = time.Now().UTC()
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO messages(id,conversation_id,author,kind,model,model_source,body,cost_usd,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		m.ID, m.ConversationID, m.Author, m.Kind, m.Model, m.ModelSource, m.Body, m.CostUSD, m.InputTokens, m.OutputTokens, m.CacheReadTokens, m.CacheWriteTokens, ts(m.CreatedAt))
+	_, err := s.db.ExecContext(ctx, `INSERT INTO messages(id,conversation_id,author,role,kind,model,model_source,body,cost_usd,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		m.ID, m.ConversationID, m.Author, m.Role, m.Kind, m.Model, m.ModelSource, m.Body, m.CostUSD, m.InputTokens, m.OutputTokens, m.CacheReadTokens, m.CacheWriteTokens, ts(m.CreatedAt))
 	if err == nil {
 		_, _ = s.db.ExecContext(ctx, `UPDATE conversations SET updated_at=? WHERE id=?`, ts(time.Now().UTC()), m.ConversationID)
 	}
@@ -252,7 +333,7 @@ func (s *Store) AddMessage(ctx context.Context, m Message) error {
 }
 
 func (s *Store) Messages(ctx context.Context, conversationID string) ([]Message, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,conversation_id,author,kind,model,model_source,body,cost_usd,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,created_at FROM messages WHERE conversation_id=? ORDER BY julianday(created_at), rowid`, conversationID)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,conversation_id,author,role,kind,model,model_source,body,cost_usd,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,created_at FROM messages WHERE conversation_id=? ORDER BY julianday(created_at), rowid`, conversationID)
 	if err != nil {
 		return nil, err
 	}
@@ -261,7 +342,7 @@ func (s *Store) Messages(ctx context.Context, conversationID string) ([]Message,
 	for rows.Next() {
 		var m Message
 		var created string
-		if err := rows.Scan(&m.ID, &m.ConversationID, &m.Author, &m.Kind, &m.Model, &m.ModelSource, &m.Body, &m.CostUSD, &m.InputTokens, &m.OutputTokens, &m.CacheReadTokens, &m.CacheWriteTokens, &created); err != nil {
+		if err := rows.Scan(&m.ID, &m.ConversationID, &m.Author, &m.Role, &m.Kind, &m.Model, &m.ModelSource, &m.Body, &m.CostUSD, &m.InputTokens, &m.OutputTokens, &m.CacheReadTokens, &m.CacheWriteTokens, &created); err != nil {
 			return nil, err
 		}
 		m.CreatedAt, _ = time.Parse(time.RFC3339Nano, created)

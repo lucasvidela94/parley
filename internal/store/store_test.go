@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -201,6 +203,166 @@ func TestMessageKeepsItsUsage(t *testing.T) {
 	}
 	if msgs[1].InputTokens != 0 || msgs[1].OutputTokens != 0 {
 		t.Fatalf("a message with no usage must stay at zero: %+v", msgs[1])
+	}
+}
+
+func TestStoreFilesArePrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix permissions")
+	}
+	dir := filepath.Join(t.TempDir(), "state")
+	path := filepath.Join(dir, "p.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("db mode = %v %v", info.Mode().Perm(), err)
+	}
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("dir mode = %v %v", info.Mode().Perm(), err)
+	}
+}
+
+func TestOpenLeavesAnExistingParentDirectoryModeAlone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix permissions")
+	}
+	dir := filepath.Join(t.TempDir(), "shared")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(filepath.Join(dir, "p.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o755 {
+		t.Fatalf("existing directory changed mode: %v %v", info.Mode().Perm(), err)
+	}
+	ctx := context.Background()
+	c := Conversation{ID: NewID("cnv"), Topic: "t", Status: "open", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
+	if err := s.CreateConversation(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddMessage(ctx, Message{ConversationID: c.ID, Author: "a", Kind: "message", Body: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"p.db", "p.db-wal", "p.db-shm"} {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s mode: %v %v", name, info, err)
+		}
+	}
+	_ = s.Close()
+}
+
+func TestRolesRoundtrip(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	c := Conversation{ID: NewID("cnv"), Topic: "t", Status: "open", CreatedAt: time.Now().UTC()}
+	if err := s.CreateConversation(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range []string{"question", "reply", ""} {
+		if err := s.AddMessage(ctx, Message{ConversationID: c.ID, Author: "a", Role: role, Kind: "message", Body: role}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	msgs, err := s.Messages(ctx, c.ID)
+	if err != nil || len(msgs) != 3 {
+		t.Fatalf("%+v %v", msgs, err)
+	}
+	for i, want := range []string{"question", "reply", ""} {
+		if msgs[i].Role != want {
+			t.Fatalf("message %d role = %q, want %q", i, msgs[i].Role, want)
+		}
+	}
+}
+
+func TestOpenBackfillsRolesInAnOlderStore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+CREATE TABLE conversations (id TEXT PRIMARY KEY, topic TEXT NOT NULL, context TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL, dir TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE messages (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, author TEXT NOT NULL, kind TEXT NOT NULL,
+  body TEXT NOT NULL, cost_usd REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL, model TEXT NOT NULL DEFAULT '',
+  model_source TEXT NOT NULL DEFAULT '', input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0);
+INSERT INTO conversations VALUES ('cnv_1','t','','open','/r','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+INSERT INTO conversations VALUES ('cnv_2','t','','open','/r','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+INSERT INTO messages(id,conversation_id,author,kind,body,cost_usd,created_at,model,model_source) VALUES
+ ('m1','cnv_1','opencode','message','declared question',0,'2026-01-01T00:00:01Z','m','declared'),
+ ('m2','cnv_1','claude','message','costly reply',0.5,'2026-01-01T00:00:02Z','', ''),
+ ('m3','cnv_1','opencode','message','plain question',0,'2026-01-01T00:00:03Z','', ''),
+ ('m4','cnv_1','claude','error','failed reply',0,'2026-01-01T00:00:04Z','', ''),
+ ('m5','cnv_1','opencode','note','a note',0,'2026-01-01T00:00:05Z','', ''),
+ ('m6','cnv_2','claude','message','solo',0,'2026-01-01T00:00:06Z','', '');`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	want := map[string]string{
+		"m1": "question", "m2": "reply", "m3": "question", "m4": "reply", "m5": "", "m6": "",
+	}
+	msgs, err := s.Messages(context.Background(), "cnv_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		if m.Role != want[m.ID] {
+			t.Fatalf("%s role = %q, want %q", m.ID, m.Role, want[m.ID])
+		}
+	}
+	msgs, err = s.Messages(context.Background(), "cnv_2")
+	if err != nil || len(msgs) != 1 || msgs[0].Role != "" {
+		t.Fatalf("single-author conversation must stay unknown: %+v %v", msgs, err)
+	}
+	var version int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 2 {
+		t.Fatalf("role migration must record completion: version=%d err=%v", version, err)
+	}
+}
+
+func TestInterruptedRoleMigrationCompletesOnReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "interrupted.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`
+CREATE TABLE conversations (id TEXT PRIMARY KEY, topic TEXT NOT NULL, context TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL, dir TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE messages (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, author TEXT NOT NULL, role TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL, body TEXT NOT NULL, cost_usd REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL, model TEXT NOT NULL DEFAULT '',
+  model_source TEXT NOT NULL DEFAULT '', input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0);
+INSERT INTO conversations VALUES ('cnv_old','t','','open','/r','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+INSERT INTO messages(id,conversation_id,author,role,kind,body,cost_usd,created_at,model,model_source)
+ VALUES ('m_reply','cnv_old','claude','','message','paid',0.5,'2026-01-01T00:00:00Z','', '');`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	msgs, err := s.Messages(context.Background(), "cnv_old")
+	if err != nil || len(msgs) != 1 || msgs[0].Role != "reply" {
+		t.Fatalf("existing role column skipped the backfill: %+v %v", msgs, err)
 	}
 }
 

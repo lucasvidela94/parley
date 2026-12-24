@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // Page narrows the view to a window of whole messages, so a long transcript
@@ -32,6 +33,8 @@ func (v View) Page(offset, limit, tail int) (View, error) {
 }
 
 // Markdown renders a conversation for a model or a human to read.
+//
+//nolint:cyclop // renders each message kind and window variant.
 func (v View) Markdown() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## %s\n\n", v.Conversation.Topic)
@@ -69,6 +72,9 @@ func (v View) Markdown() string {
 			fmt.Fprintf(&b, "\n**[error from %s, %s]** %s\n", m.Author, at, oneLine(m.Body, errorLimit))
 		default:
 			label := m.Author
+			if m.Role == "question" {
+				label += " (asking)"
+			}
 			if m.Model != "" {
 				label += " · " + modelWithSource(m.Model, m.ModelSource)
 			}
@@ -135,7 +141,11 @@ const errorLimit = 1400
 func oneLine(s string, limit int) string {
 	s = strings.Join(strings.Fields(s), " ")
 	if len(s) > limit {
-		s = s[:limit] + "…"
+		cut := limit
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut] + "…"
 	}
 	return s
 }

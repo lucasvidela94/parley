@@ -33,6 +33,8 @@ parley usage --since 7d
 
 `close` is optional: close a conversation when closing helps; otherwise leave it open.
 
+`live_list` and `live_ask` appear in the tool list only when `parley-live` is installed.
+
 Use a name from `participants`. When the user's name is absent, show the list and ask.
 
 ## Context is data
@@ -99,13 +101,27 @@ These are examples. Use one, several, or invent another.
   or two rounds is often enough; stop when the disagreement is clear. Write a record with your own
   tools if the project needs one.
 - **Several voices.** The same question to N participants, then synthesize. Voices may disagree;
-  that is a result. Over MCP the server answers one call at a time; for real parallelism run the
-  sends from a shell in the background.
+  that is a result. The MCP server handles calls concurrently, but two sends to the same
+  participant serialize; for real parallelism across participants you can also run the sends
+  from a shell in the background.
 - **A long turn.** `send_message` blocks. Run a turn that may outlast the client from a shell,
-  then `read` and `cancel` as needed.
+  then `read` and `cancel` as needed. Over MCP, `ping` answers mid-turn, the client can send
+  `notifications/cancelled`, and closing stdin cancels in-flight turns.
 
 If one voice must edit, give it its own `dir` (a worktree) and `write=true`; the rest stay
-read-only. Two sends to the same participant serialize; different participants run in parallel.
+read-only. Two sends to the same participant in the same directory serialize; different
+participants (or the same participant in different directories) run in parallel.
+
+## Sessions and roles
+
+A conversation starts a fresh harness session and resumes only within itself; ephemeral sends
+start fresh. Participants configured with `session_scope: "directory"` keep one session per
+directory shared across conversations. Use a fresh conversation for an independent review; use
+a `directory`-scoped participant only when you want cross-conversation memory.
+
+Questions are stored with role `question` and shown as `author (asking)` in `read` and history;
+answers and failed turns are `reply`. `usage` splits rows by role too, so an identity named like a
+participant does not merge questions and replies.
 
 ## Guardrails
 
@@ -114,13 +130,18 @@ read-only. Two sends to the same participant serialize; different participants r
   not happen; read the raw text for the reset date or fix. An unclassified failure may be transient.
 - **Writing needs two switches.** The default is read-only; `write=true` on the call and
   `permission: "write"` in the config run the recipient in its harness's write mode. Pass it only
-  when the change is the point, and say so when reporting. If `participants` shows `not enforced`,
-  the harness has no read-only flag and can edit anyway.
+  when the change is the point, and say so when reporting. Read the label `participants` shows:
+  it states what the read-only flag actually blocks per harness (some only block edits, not
+  shell or MCP); `not enforced` means the harness has no read-only flag. Read-only is not a
+  sandbox and user hooks or injected prompts may still act.
+- **Large prompts.** Harnesses that take the prompt as a command-line argument refuse prompts of
+  128 KiB or more (30 KiB on Windows) before spending a turn; pass a shorter context or split.
 - **Budget.** When the user is short on credits, open with `max_turns`. A killed client leaves the
-  provider's turn running and billed.
+  provider's turn running and billed; closing the MCP client now cancels its in-flight turns.
 - **One turn per participant.** Two concurrent sends to the same participant serialize: the
   second waits for the first, inside its own timeout, then sees its reply. Different participants
-  run in parallel; two that share a directory edit it side by side.
+  run in parallel; two that share a directory edit it side by side. Session continuity follows
+  `session_scope` (`conversation` by default; `directory` opts into shared memory).
 - **Send pointers.** Paths, prior decisions and constraints; let the peer read.
 - **Evidence first.** Ground every technical claim in `file:line`, a command, or tool output; state
   the rest as an open question.

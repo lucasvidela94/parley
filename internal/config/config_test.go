@@ -25,14 +25,17 @@ func TestDefaultIsEmpty(t *testing.T) {
 
 func TestSpecFromHarnessIsTheKnownSpecUntouched(t *testing.T) {
 	c := Default()
-	// Model and args belong to the call, not to the spec.
-	c.Participants["rev"] = Participant{Harness: "claude", Model: "opus", Args: []string{"--x"}}
+	c.Participants["rev"] = Participant{Harness: "claude", Model: "opus"}
 	s, _, err := c.Spec("rev")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if known, _ := harness.Known("claude"); !reflect.DeepEqual(s, known) {
 		t.Fatalf("a participant with no inline spec must resolve to its harness spec:\ngot  %+v\nwant %+v", s, known)
+	}
+	c.Participants["args"] = Participant{Harness: "claude", Args: []string{"--x"}}
+	if s, _, err := c.Spec("args"); err != nil || s.ReadOnlyNote != "custom args, unverified" {
+		t.Fatalf("custom args must lose the read-only claim: %+v %v", s.ReadOnlyNote, err)
 	}
 }
 
@@ -111,6 +114,115 @@ func TestInlineSpecReplacesHintsAndListingOfTheHarness(t *testing.T) {
 	plain, _, _ := c.Spec("plain")
 	if len(plain.ErrorHints) == 0 || len(plain.ModelsArgs) == 0 {
 		t.Fatalf("without an override the harness keeps its own: %+v", plain)
+	}
+}
+
+func TestSpecInlineMergesCostCacheSessionModelAndReadOnlyFields(t *testing.T) {
+	c := Default()
+	c.Participants["x"] = Participant{
+		Harness: "claude",
+		Spec: &harness.Spec{
+			CacheReadUsagePath:       "usage.cache_read_input_tokens",
+			CacheWriteUsagePath:      "usage.cache_creation_input_tokens",
+			CostCumulative:           true,
+			SessionModelArgs:         []string{"session", "export", "{session}"},
+			SessionModelPath:         "messages[].model.id",
+			SessionModelProviderPath: "messages[].model.providerID",
+			ReadOnlyEnv:              map[string]string{"X": "1"},
+			ReadOnlyNote:             "note",
+		},
+	}
+	s, _, err := c.Spec("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.CacheReadUsagePath == "" || s.CacheWriteUsagePath == "" || !s.CostCumulative ||
+		!slices.Equal(s.SessionModelArgs, []string{"session", "export", "{session}"}) ||
+		s.SessionModelPath != "messages[].model.id" || s.SessionModelProviderPath != "messages[].model.providerID" ||
+		s.ReadOnlyEnv["X"] != "1" || s.ReadOnlyNote != "note" {
+		t.Fatalf("inline fields were dropped: %+v", s)
+	}
+	if s.Start == nil || s.Bin != "claude" {
+		t.Fatalf("base spec lost: %+v", s)
+	}
+}
+
+func TestEmptyReadOnlyArgsSurviveSaveAndReload(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	t.Setenv("PARLEY_CONFIG", path)
+	raw := `{"participants":{"hermes-open":{"harness":"hermes","spec":{"read_only_args":[]}}}}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Save(); err != nil {
+		t.Fatal(err)
+	}
+	c2, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := c2.Spec("hermes-open")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.ReadOnlyArgs == nil || len(s.ReadOnlyArgs) != 0 || s.EnforcesReadOnly() {
+		t.Fatalf("an explicit empty read_only_args must survive Save/Load: %#v enforced=%v", s.ReadOnlyArgs, s.EnforcesReadOnly())
+	}
+}
+
+func TestReadOnlyNoteBecomesUnverifiedAfterCustomFlagsOrArgs(t *testing.T) {
+	c := Default()
+	c.Participants["hermes-reader"] = Participant{Harness: "hermes", Spec: &harness.Spec{ReadOnlyArgs: []string{"-t", "file,web"}}}
+	c.Participants["documented"] = Participant{Harness: "hermes", Spec: &harness.Spec{ReadOnlyArgs: []string{"-t", "file,web"}, ReadOnlyNote: "explicit"}}
+	c.Participants["with-args"] = Participant{Harness: "claude", Args: []string{"--mcp-config", "x.json"}}
+	c.Participants["claude-default"] = Participant{Harness: "claude", Spec: &harness.Spec{ReadOnlyArgs: []string{"--permission-mode", "default"}}}
+	cases := []struct{ name, want string }{
+		{"hermes-reader", "custom flags, unverified"},
+		{"documented", "explicit"},
+		{"with-args", "custom args, unverified"},
+		{"claude-default", "custom flags, unverified"},
+		{"claude", "no edit, shell or MCP tools"},
+	}
+	for _, tc := range cases {
+		if tc.name == "claude" {
+			c.Participants["claude"] = Participant{Harness: "claude"}
+		}
+		s, _, err := c.Spec(tc.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(s.ReadOnlyNote, tc.want) {
+			t.Fatalf("%s note = %q, want %q", tc.name, s.ReadOnlyNote, tc.want)
+		}
+	}
+}
+
+func TestEmptySessionModelArgsCanClearTheHarnessOverride(t *testing.T) {
+	c := Default()
+	c.Participants["plain"] = Participant{Harness: "opencode", Spec: &harness.Spec{SessionModelArgs: []string{}}}
+	s, _, err := c.Spec("plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.SessionModelArgs == nil || len(s.SessionModelArgs) != 0 {
+		t.Fatalf("empty session_model_args must clear the harness's: %#v", s.SessionModelArgs)
+	}
+}
+
+func TestSessionScopeIsValidated(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("PARLEY_CONFIG", path)
+	raw := `{"participants":{"x":{"harness":"claude","session_scope":"nope"}}}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "session_scope") {
+		t.Fatalf("invalid session_scope must be rejected: %v", err)
 	}
 }
 

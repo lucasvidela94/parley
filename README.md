@@ -59,8 +59,27 @@ Checked on 2026-10-25 against the binaries installed here:
   `codex exec resume` has no `--sandbox` flag (checked against `codex exec resume --help`).
 - Cursor 2026.10.19, end to end: `result` carries the text, `session_id` the session, `--resume`
   keeps it, and `--mode plan` is accepted. It refuses to start in an untrusted directory.
-- Pi answered `401` inside its JSON stream with exit 0, which the adapter cannot read; its spec
-  now uses text mode, where the error goes to stderr with exit 1.
+- Pi answered `401` inside its JSON stream with exit 0; since then its spec uses JSON mode with the
+  array-walking `message.content[].text` path, so the fix is covered by the spec's parser.
+
+Checked on 2026-12-24 against parley v0.13.0 / opencode v2.6.6 / claude 2.1.354:
+
+- Read-only labels and flags were audited with real permission output: `opencode debug agents`
+  shows the `plan` agent allows `*` (shell and MCP), so parley now runs OpenCode with
+  `--standalone` and a `parley-readonly` agent passed through `OPENCODE_CONFIG_CONTENT`; Claude uses
+  `--tools Read,Grep,Glob --strict-mcp-config`. Canary turns on 2026-12-24 (asked to create a file)
+  left no file on disk: OpenCode exposed only `read/grep/glob` and Claude disabled `Write`, with no
+  shell tool; Claude hooks remain untested and are noted in the label.
+- OpenCode's shared background service was observed hiding `PARLEY_CHAIN`/`PARLEY_DEPTH` from
+  `parley mcp`; `--standalone` keeps them in the child and makes the turn's process tree die on
+  cancellation.
+- The MCP server answers `ping` and handles `notifications/cancelled` while a turn is in flight;
+  `initialize` only negotiates protocol versions it supports.
+- Two `--standalone` OpenCode runs with the same `--session` kept the same session id and
+  `opencode session export` reported the model; `--standalone` also carried `PARLEY_*` into its
+  `parley mcp` child and killed the tree on cancel.
+- Role backfill, session scope, strict tool-argument validation, and the Windows zip updater have
+  unit coverage.
 
 Checked on 2026-12-05 against parley v0.11.2:
 
@@ -89,10 +108,16 @@ parley setup --write
 `setup` detects the harness binaries on your `PATH` and writes:
 
 - `claude mcp add --scope user parley -e PARLEY_IDENTITY=claude -- <parley> mcp`
-- `mcp.servers.parley` in `~/.config/opencode/opencode.json` (with a `.bak`)
+- `mcp.servers.parley` in `~/.config/opencode/opencode.json` (the first edit keeps the original
+  as `.bak`, later edits keep rotated `.bak-YYYYMMDD-HHMMSS` copies, writes are atomic; existing
+  `parley` settings such as `pool`, `timeout` and extra environment keys are preserved, and both
+  the config and skill paths follow `$XDG_CONFIG_HOME` or `~/.config`)
 - the `parley` skill into `~/.config/opencode/skills`, `~/.claude/skills` and `~/.agents/skills`
 
-It only adds what is missing; it never overwrites an existing participant.
+It only adds what is missing; it never overwrites an existing participant. `parley update` and
+`go install` builds resolve a clean tagged version from the binary's build info when no
+`-ldflags` version was set; `+dirty` and pseudo-versions are treated as development builds and
+refuse to self-update without `--force`.
 
 **No npm wrapper.** parley is a Go binary, not a JS package. npm would add a Node dependency
 and a postinstall download for no gain; `go install` and the release binaries cover both
@@ -136,7 +161,8 @@ parley read cnv_123 --offset 10 --limit 10
 parley read cnv_123 --json             # messages as objects: author, model, kind, body, created_at
 parley cancel cnv_123                  # stop the turn running in that conversation
 parley close cnv_123 --note "in-memory plus a pending benchmark"
-parley list
+parley list --all                  # --all ignores the current directory; --limit N caps rows
+parley list [dir]                  # defaults to the current directory
 parley models cursor-opus              # what that participant's harness accepts as `model`
 parley usage                           # cost, tokens and failures by participant and model
 parley usage --since 7d                # or 24h, or a date (2026-11-01)
@@ -179,9 +205,16 @@ transcript is one `read` away.
 Every message is recorded under its author: the recipient's participant name for replies,
 and the local identity for what you send. The local identity is `PARLEY_IDENTITY` (which
 `parley setup` sets per harness), else `identity` in the config, else `self`. Name it so the
-record reads well: `"identity": "momo"`. A reply also records the participant's configured
-`model`, so `read` shows `### kimi · opencode-go/kimi-k3` and a header listing every voice in
-the order it first spoke.
+record reads well: `"identity": "momo"`. A message also carries a `role`: `question` for what
+you send, `reply` for an answer or a failed turn. `read` shows `### momo (asking) · model`;
+the header lists every voice in the order it first spoke. A reply also records the participant's configured
+`model`, so `read` shows `### kimi · opencode-go/kimi-k3`. Because the role is stored, a local
+identity named `opencode` asking participant `opencode` produces two distinguishable rows:
+`opencode (asking)` and `opencode` replying. `usage` splits rows by role too.
+
+When parley hands a turn to a child, it also sets `PARLEY_PARTICIPANT` and the child's MCP server
+prefers that name when `PARLEY_DEPTH` is above zero, so a nested voice is recorded as the
+participant it was invoked as rather than as the harness registration's fixed identity.
 
 A question can record the model that asked: set `PARLEY_MODEL` in the environment of the
 process that runs `parley mcp` (the same place `PARLEY_IDENTITY` goes). It is opaque and never
@@ -220,9 +253,10 @@ the store keeps what it had.
   turn is recorded as an error.
 - Ctrl-C or `SIGTERM` on `parley send` (or on the MCP server) kills the harness too.
   `SIGKILL` cannot be caught: a harness started by a killed parley keeps running.
-- **A long turn needs a shell to watch.** `send_message` waits for the reply, and the MCP server
-  answers one call at a time, so an agent cannot poll `read` while its own send is blocked. For a
-  turn that may outlast the client, run it from a shell in the background and poll:
+- **A long turn needs a shell to watch.** `send_message` waits for the reply, and although the
+  MCP server now handles requests concurrently, an agent blocked inside a tool call cannot poll
+  `read` for that same call. For a turn that may outlast the client, run it from a shell in the
+  background and poll:
 
   ```bash
   parley send --to claude --in cnv_123 --timeout 900 "review this diff" &
@@ -232,7 +266,9 @@ the store keeps what it had.
 
   A client-side timeout that abandons the call may leave the server's turn running; `read` says
   whether it is still alive, and the reply lands in the transcript when it finishes. A timeout
-  parley raises kills the harness and records an error.
+  parley raises kills the harness and records an error. Over MCP, `ping` is answered while a turn
+  runs, `notifications/cancelled` cancels the matching request, and closing stdin cancels every
+  in-flight turn so a dead client does not keep a harness running.
 - **Cancelling stops the local process, not the provider.** A request the provider already
   received may still finish and be billed. Cost is reported by Claude and OpenCode only, and
   `read` sums it. Tokens are shown per message (`12024 in / 866 out`) for Cursor, Codex and
@@ -249,8 +285,10 @@ parley update           # download, verify sha256, replace the binary, refresh t
 parley setup --skills   # refresh only the skill (update runs this with the new binary)
 ```
 
-Updates come from GitHub releases. Builds made with `go install` at a tagged version can
-self-update; `dev` builds refuse unless you pass `--force`.
+Updates come from GitHub releases. Builds made with `go install` at a tagged version resolve
+their version from the module build info and can self-update; `dev` builds refuse unless you pass
+`--force`. Windows releases ship a `.zip`; the updater selects the archive format from the release
+asset name, not from the temporary download name.
 
 ## Supported harnesses
 
@@ -289,6 +327,8 @@ One declarative adapter, no Go required. A harness is a spec:
 | `session_model_args` / `session_model_path` / `session_model_provider_path` | JSON output only: argv that prints the harness's record of one session, run after a turn whose output named no model (`{session}` and `{dir}` are substituted). The path takes the last non-empty value, because a session holds every message; with a provider path the model is recorded as `provider/id`, the spelling `--model` accepts. OpenCode declares it: its turn events carry no model, but `session export` does. A failure records nothing and never fails the turn |
 | `models_args` | argv that makes the CLI print its models; `parley models <name>` runs it and shows the output as is (built in for opencode, cursor and pi). A spec without it is not an error: `models` reports that the harness has no listing and how to pick an id |
 | `read_only_args` / `write_args` | appended when the turn is read-only / may write |
+| `read_only_env` | map of environment variables added only on read-only turns (OpenCode uses it for the `parley-readonly` agent) |
+| `read_only_note` | short neutral description of what the read-only flag actually blocks; shown by `participants` |
 | `model_args` | appended when the participant sets `model` (`{model}` is substituted) |
 | `effort_args` / `efforts` | appended when a call asks for an effort tier (`{effort}` is substituted), and the values the CLI accepts, so a typo fails before a turn. Only for a CLI with its own flag: Claude Code declares `--effort` with `low`, `medium`, `high`, `xhigh`, `max`. Harnesses that carry the tier in the model id declare neither |
 
@@ -341,6 +381,7 @@ it returns, which is what you need to fill `text_path` and `session`.
 | `model` | optional, native to that harness; parley passes it through untouched. Omit it to let the harness decide: `participants` says the default is not pinned and shows the last model that harness reported |
 | `args` | optional extra argv, appended after the spec's flags |
 | `dir` | working directory for this participant's turns (default: where parley runs) |
+| `session_scope` | `"conversation"` (default): each conversation starts and resumes its own harness session, and ephemeral sends always start fresh. `"directory"`: legacy behaviour, one session per participant and directory shared across conversations |
 | `permission` | `read_only` (default) or `write`. A peer edits only when this is `write` **and** the call passes `--write` / `write=true`; with a `read_only` participant the flag is ignored and the result says so |
 | `spec` | an inline spec, merged over the harness spec (see above) |
 
@@ -421,19 +462,29 @@ resuming may keep the old tier.
 Without `--write` / `write=true`, or when the participant is `read_only`, parley launches the
 harness in its own read-only mode:
 
-| harness | flags |
-|---|---|
-| claude | `--permission-mode plan --disallowedTools Write,Edit,MultiEdit,NotebookEdit` |
-| opencode | `--agent plan` |
-| codex | `-c sandbox_mode="read-only"` |
-| cursor | `--mode plan` |
-| pi | `--no-tools` |
-| hermes | `-t safe` (web, vision, image_gen: no file reads either) |
-| omp | `--no-tools` |
+| harness | flags | what the flag actually blocks (canary/evidence) |
+|---|---|---|
+| claude | `--permission-mode plan --tools Read,Grep,Glob --strict-mcp-config` | built-in tools reduced to Read/Grep/Glob, no MCP servers; canary passed 2026-12-24; user hooks are outside this and untested |
+| opencode | `--standalone --agent parley-readonly` plus `read_only_env.OPENCODE_CONFIG_CONTENT` | agent denies `*` then allows read/grep/glob, and denies `.env` reads; canary passed 2026-12-24 (only read/grep/glob exposed); built-in `plan` alone allowed shell/MCP |
+| codex | `-c sandbox_mode="read-only"` | filesystem writes blocked by the sandbox; MCP tools are not covered |
+| cursor | `--mode plan` | no edits; shell behaviour unverified |
+| pi | `--no-tools` | no tools (unverified) |
+| hermes | `-t safe` (web, vision, image_gen: no file reads either) | no files (unverified) |
+| omp | `--no-tools` | no tools (unverified) |
 
-The prompt says read-only too, but the flag is what holds. An inline spec without
-`read_only_args` cannot be restricted; `parley participants` marks it
-`read_only (not enforced …)` instead of pretending.
+Read-only is a flag-level restriction, not a sandbox. The prompt says read-only too; the flag
+is what holds, and the table above says when it only partially holds. `participants` shows a
+harness-specific label (from `read_only_note`) plus the write switch, so a user knows what is
+covered instead of reading a blanket promise. Overriding `bin`, `start`, `continue`,
+`read_only_args` or `read_only_env`, adding a custom `read_only_note`, or passing participant
+`args` changes that label to `custom flags, unverified` / `custom args, unverified` unless the
+spec declares its own note. An inline spec without `read_only_args` cannot be
+restricted; `parley participants` marks it `read_only (not enforced …)` instead of pretending.
+
+For a strict reviewer, `session_scope` defaults to `conversation` and large prompts are refused
+before a turn if the harness takes the prompt as an argv argument. The OpenCode read-only agent
+cannot run `git diff` or tests by design; pass the diff in the context. The canary turns passed
+on 2026-12-24; user Claude hooks remain outside the flag and untested.
 
 The read-only flags are a default, not a cage. Override them per participant when a harness's
 read-only mode is too tight — Hermes's `safe` toolset cannot read the repo, and its `file`
@@ -447,19 +498,22 @@ toolset brings `write_file` and `patch` along with `read_file`:
 
 `hermes` stays truly read-only; `hermes-reader` can read the code but could also write, so it
 points at a worktree. An empty list (`"read_only_args": []`) removes the restriction, and
-`participants` then says `not enforced`. These modes belong to each harness:
-parley does not sandbox anything (see D14 in `docs/decisions.md`).
+`participants` then says `not enforced` (the empty list survives save/load). These modes belong to
+each harness: parley does not sandbox anything (see D14 in `docs/decisions.md`).
 
 ### Concurrency
 
-Turns to **different** participants run in parallel. Turns to the **same** participant that
-share a harness session are serialized, across processes: the second `send` waits for the
-first, then resumes the same session and sees the reply that arrived meanwhile (D15). Waiting
-counts against the turn's timeout, shows in `read` as a turn in progress, and `parley cancel`
-stops it like any other. The lock is a lease in the store refreshed while the turn runs, so a
-process that dies stops holding it after a few seconds. Harnesses with no session continuity
-(none of the built-ins today) are not serialized, and neither are two models of one participant, which have
-separate sessions. Consequences that remain:
+Turns to **different** participants run in parallel. Turns to the **same** participant and
+directory are serialized, across processes, even when they belong to different conversations:
+the second `send` waits for the first, inside its own timeout (D15). With the default
+`session_scope: "conversation"` a new conversation starts a fresh harness session; set
+`"session_scope": "directory"` for a participant that should remember across conversations, and
+existing legacy session rows keep working under that scope. Waiting counts against the turn's
+timeout, shows in `read` as a turn in progress, and `parley cancel` stops it like any other. The
+lock is a lease in the store refreshed while the turn runs, so a process that dies stops holding
+it after a few seconds. The MCP server handles calls concurrently: `ping`, `tools/list`,
+`notifications/cancelled` and calls to other participants do not wait behind a blocked turn.
+Consequences that remain:
 
 - Two participants that point at the same directory run side by side there; with `write` they
   can edit the same files. Point a writing participant at its own worktree with `dir`.
@@ -468,18 +522,24 @@ separate sessions. Consequences that remain:
 
 ## How session continuity works
 
-Per participant and per working directory, parley stores one session id. The first turn uses
-`start`, later turns use `continue` with that id (Claude: `--session-id` / `--resume`;
-OpenCode: `--session`). If the session vanished, parley starts a fresh one instead of failing.
-`parley session reset <name>` clears it.
+By default a conversation owns its harness session: the first turn uses `start`, later turns in
+that conversation use `continue` with that id (Claude: `--session-id` / `--resume`; OpenCode:
+`--standalone` with `--session {id}`). A second conversation starts fresh, so an "independent"
+review cannot silently resume the first one's history. Participants with
+`"session_scope": "directory"` keep the legacy key: one session per participant and directory,
+shared by every conversation, stored under the participant name so existing rows survive.
+If the session vanished, parley starts a fresh one instead of failing. `parley session reset
+<name>` clears every session for that participant, including conversation-scoped ones.
 
 ## Guarantees
 
 1. **Read-only by default.** Unless `write=true` and its config allows it, a consulted agent
-   runs in its harness's read-only mode (see Configuration).
+   runs in its harness's read-only mode (see the per-harness table above; labels say what the
+   flag covers instead of claiming a sandbox).
 2. **A timeout is never agreement.** It returns an error and is recorded as an error message.
 3. **No cycles.** `PARLEY_CHAIN` travels to the child process; a recipient already in the
-   chain is rejected. `PARLEY_DEPTH` stops at three hops.
+   chain is rejected. `PARLEY_DEPTH` stops at three hops. OpenCode runs `--standalone` so its
+   `parley mcp` child inherits those variables instead of losing them in the shared service.
 4. **Each agent owns its context.** Only the message and the explicit context cross the
    channel, never the private session history of the other side.
 5. **Prompt content is untrusted.** History, context and the peer's message reach the
@@ -511,8 +571,16 @@ OpenCode: `--session`). If the session vanished, parley starts a fresh one inste
 - Two participants that point at the same directory run side by side there. See Concurrency.
 - Cancelling cannot recall a request a provider already received, and token counts exist only
   for the harnesses that report them. See Cost and cancelling.
-- The MCP server handles one call at a time, so an agent cannot cancel its own running
-  `send_message`; use `parley cancel` from a shell.
+- OpenCode, Cursor, Pi, omp and Hermes receive the prompt on argv, so prompts of 128 KiB or more
+  (30 KiB on Windows) are refused before a turn is spent; the prompt is also visible in `ps`. A
+  structured OpenCode v2 API adapter that avoids argv and exposes `session.interrupt` is deferred.
+- OpenCode's shared service issue is avoided with `--standalone`, which starts a private server
+  per turn and costs a few seconds of startup; sessions still persist on disk.
+- The MCP server runs requests concurrently, but an agent blocked on its own `send_message` tool
+  call still cannot poll `read` until that call returns; run a long turn from a shell and use
+  `parley cancel`, or rely on `notifications/cancelled` when the client supports it.
+- `parley update` on Windows now selects the `.zip` asset by release asset name; replacing a
+  running executable may still require closing it first depending on the Windows file lock.
 
 ## Development
 

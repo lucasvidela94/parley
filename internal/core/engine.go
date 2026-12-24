@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lucasvidela94/parley/internal/config"
 	"github.com/lucasvidela94/parley/internal/harness"
@@ -38,6 +41,7 @@ const (
 // It knows nothing about debates, votes or decisions. Those are conventions the
 // agents agree on over plain messages.
 type Engine struct {
+	cfgMu      sync.RWMutex
 	cfg        config.Config
 	st         *store.Store
 	identity   string
@@ -97,14 +101,19 @@ func New(cfg config.Config, st *store.Store) *Engine { return NewWith(cfg, st, n
 
 // NewWith lets a test supply the harness. nil means the generic CLI adapter.
 func NewWith(cfg config.Config, st *store.Store, factory func(config.Participant) harness.Harness) *Engine {
+	depth, _ := strconv.Atoi(os.Getenv("PARLEY_DEPTH"))
 	id := os.Getenv("PARLEY_IDENTITY")
+	if depth > 0 {
+		if p := os.Getenv("PARLEY_PARTICIPANT"); p != "" {
+			id = p
+		}
+	}
 	if id == "" {
 		id = cfg.Identity
 	}
 	if id == "" {
 		id = "self"
 	}
-	depth, _ := strconv.Atoi(os.Getenv("PARLEY_DEPTH"))
 	var chain []string
 	for _, c := range strings.Split(os.Getenv("PARLEY_CHAIN"), ",") {
 		if c = strings.TrimSpace(c); c != "" {
@@ -114,9 +123,15 @@ func NewWith(cfg config.Config, st *store.Store, factory func(config.Participant
 	return &Engine{cfg: cfg, st: st, identity: id, model: os.Getenv("PARLEY_MODEL"), depth: depth, chain: chain, newHarness: factory, pollEvery: cancelPoll, staleAfter: staleAfter}
 }
 
+func (e *Engine) snapshot() config.Config {
+	e.cfgMu.RLock()
+	defer e.cfgMu.RUnlock()
+	return e.cfg
+}
+
 func (e *Engine) Identity() string      { return e.identity }
 func (e *Engine) DeclaredModel() string { return e.model }
-func (e *Engine) Config() config.Config { return e.cfg }
+func (e *Engine) Config() config.Config { return e.snapshot() }
 func (e *Engine) Shutdown() error       { return e.st.Close() }
 
 // Reload re-reads the config when its file was edited since it was loaded, so
@@ -124,6 +139,8 @@ func (e *Engine) Shutdown() error       { return e.st.Close() }
 // broken edit is returned and the last good config stays in place. Identity and
 // the store are fixed when the process starts and are not reloaded.
 func (e *Engine) Reload() error {
+	e.cfgMu.Lock()
+	defer e.cfgMu.Unlock()
 	if !e.cfg.Changed() {
 		return nil
 	}
@@ -173,7 +190,8 @@ func (r ModelReport) Text() string {
 // ModelReport answers how to pick a model for a participant. A listing failure
 // is an error: the caller asked for the listing.
 func (e *Engine) ModelReport(ctx context.Context, participant string) (ModelReport, error) {
-	spec, p, err := e.cfg.Spec(participant)
+	cfg := e.snapshot()
+	spec, p, err := cfg.Spec(participant)
 	if err != nil {
 		return ModelReport{}, err
 	}
@@ -190,7 +208,7 @@ func (e *Engine) ModelReport(ctx context.Context, participant string) (ModelRepo
 	if len(spec.ModelsArgs) == 0 {
 		return report, nil
 	}
-	out, err := harness.ListModels(ctx, spec, e.participantDir(participant))
+	out, err := harness.ListModels(ctx, spec, e.participantDirIn(cfg, participant))
 	if err != nil {
 		return ModelReport{}, err
 	}
@@ -212,21 +230,24 @@ func (e *Engine) Models(ctx context.Context, participant string) (string, error)
 }
 
 func (e *Engine) Participants(ctx context.Context) []map[string]string {
-	names := make([]string, 0, len(e.cfg.Participants))
-	for n := range e.cfg.Participants {
+	cfg := e.snapshot()
+	names := make([]string, 0, len(cfg.Participants))
+	for n := range cfg.Participants {
 		names = append(names, n)
 	}
 	sort.Strings(names)
 	out := make([]map[string]string, 0, len(names))
 	for _, n := range names {
-		p := e.cfg.Participants[n]
+		p := cfg.Participants[n]
 		perm := `read_only (edits also need permission: "write" in the config)`
 		if !p.ReadOnly() {
 			perm = "write (a call must also pass write=true)"
-		} else if s, _, err := e.cfg.Spec(n); err == nil && !s.EnforcesReadOnly() {
+		} else if s, _, err := cfg.Spec(n); err != nil || !s.EnforcesReadOnly() {
 			// Say so instead of pretending: without read-only flags the only
 			// restriction is a line in the prompt.
 			perm = "read_only (not enforced: the spec has no read_only_args)"
+		} else if s.ReadOnlyNote != "" {
+			perm = fmt.Sprintf(`read_only (%s; edits also need permission: "write" in the config)`, s.ReadOnlyNote)
 		}
 		h := p.Harness
 		if h == "" {
@@ -267,6 +288,8 @@ func (e *Engine) Open(ctx context.Context, topic, contextStr string, maxTurns in
 
 // Send delivers one message to one participant and waits for the reply. With no
 // conversation id it creates an ephemeral one and closes it right after.
+//
+//nolint:cyclop // orchestration: preflight, persist the question, call, record the outcome.
 func (e *Engine) Send(ctx context.Context, req SendRequest) (SendResult, error) {
 	if req.To == "" {
 		return SendResult{}, errors.New("missing recipient")
@@ -275,10 +298,11 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (SendResult, error) 
 	if msg == "" {
 		return SendResult{}, fmt.Errorf("empty message (to %q)", req.To)
 	}
-	if _, ok := e.cfg.Participants[req.To]; !ok {
-		return SendResult{}, fmt.Errorf("unknown participant %q (available: %s)", req.To, strings.Join(e.names(), ", "))
+	cfg := e.snapshot()
+	if _, ok := cfg.Participants[req.To]; !ok {
+		return SendResult{}, fmt.Errorf("unknown participant %q (available: %s)", req.To, strings.Join(e.names(cfg), ", "))
 	}
-	if err := e.preflight(req); err != nil {
+	if err := e.preflight(cfg, req); err != nil {
 		return SendResult{}, err
 	}
 
@@ -286,6 +310,9 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (SendResult, error) 
 	var conv store.Conversation
 	var err error
 	if ephemeral {
+		if err := e.checkPromptFits(cfg, req, msg, nil, req.Context); err != nil {
+			return SendResult{}, err
+		}
 		conv, err = e.openEphemeral(ctx, msg, req.Context)
 		if err != nil {
 			return SendResult{}, err
@@ -304,6 +331,11 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (SendResult, error) 
 	if err != nil {
 		return SendResult{}, err
 	}
+	if !ephemeral {
+		if err := e.checkPromptFits(cfg, req, msg, history, conv.Context); err != nil {
+			return SendResult{}, err
+		}
+	}
 	// The limit is checked before anything is recorded, so a refused turn
 	// leaves no question without an answer behind it.
 	ok, err := e.st.SpendTurn(ctx, conv.ID)
@@ -321,14 +353,14 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (SendResult, error) 
 	if err := e.recordQuestion(ctx, conv.ID, questionID, msg); err != nil {
 		return SendResult{}, fmt.Errorf("record message: %w", err)
 	}
-	model := e.callModel(req)
-	source := e.modelSource(req)
+	model := e.callModel(cfg, req)
+	source := e.modelSource(cfg, req)
 
 	in := promptInput{
 		identity:     e.identity,
 		name:         req.To,
-		dir:          e.participantDir(req.To),
-		readOnly:     e.readOnly(req.To, req.Write),
+		dir:          e.participantDirIn(cfg, req.To),
+		readOnly:     e.readOnlyIn(cfg, req.To, req.Write),
 		message:      msg,
 		context:      mergeContext(conv.Context, req.Context),
 		history:      history,
@@ -341,19 +373,23 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (SendResult, error) 
 		}
 	}()
 	rep, err := e.cancellable(ctx, conv.ID, req.To, func(ctx context.Context) (harness.Reply, error) {
-		return e.turn(ctx, &release, turnRequest{name: req.To, model: req.Model, effort: req.Effort, timeout: requestTimeout(req.TimeoutS, e.cfg.DefaultTimeoutS), write: req.Write}, func(dir string, readOnly bool) string {
+		return e.turn(ctx, &release, turnRequest{cfg: cfg, convID: conv.ID, ephemeral: ephemeral, name: req.To, model: req.Model, effort: req.Effort, timeout: requestTimeout(req.TimeoutS, cfg.DefaultTimeoutS), write: req.Write}, func(dir string, readOnly bool) (string, error) {
 			in.dir = dir
 			in.readOnly = readOnly
 			// A turn that waited for the participant starts after other replies
 			// landed; the snapshot taken at the top of Send would hide them.
 			in.history = e.freshHistory(ctx, conv.ID, questionID, in.history)
-			return renderPrompt(in)
+			prompt := renderPrompt(in)
+			if err := checkArgPromptBytes(cfg, req.To, prompt); err != nil {
+				return "", err
+			}
+			return prompt, nil
 		})
 	})
 	if err != nil {
 		// Recorded with a fresh context: a cancelled turn still owes the
 		// transcript its error.
-		recordErr := e.st.AddMessage(context.WithoutCancel(ctx), store.Message{ConversationID: conv.ID, Author: req.To, Kind: "error", Model: model, ModelSource: source, Body: err.Error()})
+		recordErr := e.st.AddMessage(context.WithoutCancel(ctx), store.Message{ConversationID: conv.ID, Author: req.To, Role: "reply", Kind: "error", Model: model, ModelSource: source, Body: err.Error()})
 		if ephemeral {
 			recordErr = errors.Join(recordErr, e.st.SetStatus(context.WithoutCancel(ctx), conv.ID, "closed"))
 		}
@@ -365,7 +401,7 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (SendResult, error) 
 	// A configured model is what the user asked for and wins; otherwise record
 	// the one the harness says it ran, so the transcript says who spoke.
 	model, source = recordedModel(model, source, rep)
-	reply := store.Message{ConversationID: conv.ID, Author: req.To, Kind: "message", Model: model, ModelSource: source, Body: rep.Text, CostUSD: rep.CostUSD, InputTokens: rep.InputTokens, OutputTokens: rep.OutputTokens, CacheReadTokens: rep.CacheReadTokens, CacheWriteTokens: rep.CacheWriteTokens}
+	reply := store.Message{ConversationID: conv.ID, Author: req.To, Role: "reply", Kind: "message", Model: model, ModelSource: source, Body: rep.Text, CostUSD: rep.CostUSD, InputTokens: rep.InputTokens, OutputTokens: rep.OutputTokens, CacheReadTokens: rep.CacheReadTokens, CacheWriteTokens: rep.CacheWriteTokens}
 	// The answer is paid for: a signal that lands after it arrives must not
 	// keep it out of the transcript.
 	ctx = context.WithoutCancel(ctx)
@@ -378,11 +414,49 @@ func (e *Engine) Send(ctx context.Context, req SendRequest) (SendResult, error) 
 		_ = e.st.SetStatus(ctx, conv.ID, "closed")
 	}
 	conv, _ = e.st.Conversation(ctx, conv.ID)
-	return SendResult{Conversation: conv, Reply: reply, CostUSD: rep.CostUSD, Notice: e.writeNotice(req)}, nil
+	return SendResult{Conversation: conv, Reply: reply, CostUSD: rep.CostUSD, Notice: e.writeNotice(cfg, req)}, nil
+}
+
+func (e *Engine) checkPromptFits(cfg config.Config, req SendRequest, msg string, history []store.Message, shared string) error {
+	spec, _, err := cfg.Spec(req.To)
+	if err != nil {
+		return err
+	}
+	if spec.Prompt != "arg" {
+		return nil
+	}
+	in := promptInput{
+		identity: e.identity,
+		name:     req.To,
+		dir:      e.participantDirIn(cfg, req.To),
+		readOnly: e.readOnlyIn(cfg, req.To, req.Write),
+		message:  msg,
+		context:  mergeContext(shared, req.Context),
+		history:  history,
+	}
+	return checkArgPromptBytes(cfg, req.To, renderPrompt(in))
+}
+
+func checkArgPromptBytes(cfg config.Config, participant, prompt string) error {
+	spec, _, err := cfg.Spec(participant)
+	if err != nil {
+		return err
+	}
+	if spec.Prompt != "arg" {
+		return nil
+	}
+	limit := 128 << 10
+	if runtime.GOOS == "windows" {
+		limit = 30 << 10
+	}
+	if len(prompt) >= limit {
+		return fmt.Errorf("prompt is %d bytes and %s takes the prompt as a command-line argument (limit %d bytes); shorten the context", len(prompt), participant, limit)
+	}
+	return nil
 }
 
 func (e *Engine) recordQuestion(ctx context.Context, convID, questionID, body string) error {
-	m := store.Message{ID: questionID, ConversationID: convID, Author: e.identity, Kind: "message", Body: body}
+	m := store.Message{ID: questionID, ConversationID: convID, Author: e.identity, Role: "question", Kind: "message", Body: body}
 	if e.model != "" {
 		m.Model, m.ModelSource = e.model, modelDeclared
 	}
@@ -391,11 +465,11 @@ func (e *Engine) recordQuestion(ctx context.Context, convID, questionID, body st
 
 // callModel is the model a call asks for: its own override, else the
 // participant's configured one, else empty.
-func (e *Engine) callModel(req SendRequest) string {
+func (e *Engine) callModel(cfg config.Config, req SendRequest) string {
 	if req.Model != "" {
 		return req.Model
 	}
-	return e.cfg.Participants[req.To].Model
+	return cfg.Participants[req.To].Model
 }
 
 // recordedModel is what the transcript stores for a finished turn. A requested
@@ -415,11 +489,11 @@ func recordedModel(requested, source string, rep harness.Reply) (string, string)
 // participant's configuration, or empty when the call pinned nothing. The
 // store only trusts "reported" (set after a turn where nothing was pinned and
 // the harness named the model) to describe a harness default.
-func (e *Engine) modelSource(req SendRequest) string {
+func (e *Engine) modelSource(cfg config.Config, req SendRequest) string {
 	if req.Model != "" {
 		return "override"
 	}
-	if e.cfg.Participants[req.To].Model != "" {
+	if cfg.Participants[req.To].Model != "" {
 		return "configured"
 	}
 	return ""
@@ -427,20 +501,20 @@ func (e *Engine) modelSource(req SendRequest) string {
 
 // preflight runs the checks that must happen before a conversation is opened, a
 // turn is spent or a question is recorded.
-func (e *Engine) preflight(req SendRequest) error {
-	if err := e.guard(req.To); err != nil {
+func (e *Engine) preflight(cfg config.Config, req SendRequest) error {
+	if err := e.guard(cfg, req.To); err != nil {
 		return err
 	}
-	return e.checkEffort(req)
+	return e.checkEffort(cfg, req)
 }
 
 // checkEffort rejects an effort the harness cannot express before a turn is
 // spent. It runs before the conversation is opened or the question recorded.
-func (e *Engine) checkEffort(req SendRequest) error {
+func (e *Engine) checkEffort(cfg config.Config, req SendRequest) error {
 	if req.Effort == "" {
 		return nil
 	}
-	spec, _, err := e.cfg.Spec(req.To)
+	spec, _, err := cfg.Spec(req.To)
 	if err != nil {
 		return err
 	}
@@ -454,8 +528,8 @@ func (e *Engine) checkEffort(req SendRequest) error {
 }
 
 // writeNotice explains a write=true that the participant's config overrides.
-func (e *Engine) writeNotice(req SendRequest) string {
-	if !req.Write || !e.cfg.Participants[req.To].ReadOnly() {
+func (e *Engine) writeNotice(cfg config.Config, req SendRequest) string {
+	if !req.Write || !cfg.Participants[req.To].ReadOnly() {
 		return ""
 	}
 	return fmt.Sprintf(`write=true was ignored: %s is read_only; set "permission": "write" for it in the config to allow edits`, req.To)
@@ -551,11 +625,19 @@ func (e *Engine) Cancel(ctx context.Context, id string) ([]store.RunningTurn, er
 }
 
 func (e *Engine) List(ctx context.Context, dir string, limit int) ([]store.Conversation, error) {
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
 	return e.st.ListConversations(ctx, dir, limit)
 }
 
+func (e *Engine) ListAll(ctx context.Context, limit int) ([]store.Conversation, error) {
+	return e.st.ListConversations(ctx, "", limit)
+}
+
 func (e *Engine) ResetSession(ctx context.Context, participant, dir string) error {
-	if _, ok := e.cfg.Participants[participant]; !ok {
+	cfg := e.snapshot()
+	if _, ok := cfg.Participants[participant]; !ok {
 		return fmt.Errorf("unknown participant: %q", participant)
 	}
 	return e.st.ClearSession(ctx, participant, dir)
@@ -609,63 +691,68 @@ func (e *Engine) cancellable(ctx context.Context, convID, name string, fn func(c
 // turnRequest is what one harness call needs besides the prompt. model is the
 // per-call override, empty to use the participant's own.
 type turnRequest struct {
-	name    string
-	model   string
-	effort  string
-	timeout time.Duration
-	write   bool
+	cfg       config.Config
+	convID    string
+	ephemeral bool
+	name      string
+	model     string
+	effort    string
+	timeout   time.Duration
+	write     bool
 }
 
 // modelSep joins the parts of a session key.
 const modelSep = "\x1f"
 
-// turnSessionKey keys a turn that changes what runs: a model override, an
-// effort tier, or both. Harnesses ignore one or the other when resuming (claude
-// keeps the model of the session), so each combination gets its own session.
-func turnSessionKey(name, model, effort string) string {
-	parts := []string{name}
+func turnSessionKey(name, convID, scope, model, effort string) string {
+	key := name
+	if scope == "conversation" {
+		key += modelSep + "conv" + modelSep + convID
+	}
 	if model != "" || effort != "" {
-		parts = append(parts, model)
+		key += modelSep + model
+		if effort != "" {
+			key += modelSep + effort
+		}
 	}
-	if effort != "" {
-		parts = append(parts, effort)
-	}
-	return strings.Join(parts, modelSep)
+	return key
 }
 
-func (e *Engine) turn(ctx context.Context, release *func(), tr turnRequest, build func(dir string, readOnly bool) string) (harness.Reply, error) {
+//nolint:cyclop // session key selection, continuation fallback and cost bookkeeping.
+func (e *Engine) turn(ctx context.Context, release *func(), tr turnRequest, build func(dir string, readOnly bool) (string, error)) (harness.Reply, error) {
 	name, timeout := tr.name, tr.timeout
-	spec, p, err := e.cfg.Spec(name)
+	spec, p, err := tr.cfg.Spec(name)
 	if err != nil {
 		return harness.Reply{}, err
 	}
-	dir := e.participantDir(name)
+	dir := e.participantDirIn(tr.cfg, name)
 	var h harness.Harness
 	if e.newHarness != nil {
 		h = e.newHarness(p)
 	} else {
 		h = harness.NewCLI(spec)
 	}
-	readOnly := e.readOnly(name, tr.write)
+	readOnly := e.readOnlyIn(tr.cfg, name, tr.write)
 	model := p.Model
-	sessionKey := name
 	keyModel := ""
 	if tr.model != "" && tr.model != p.Model {
 		model = tr.model
 		keyModel = tr.model
 	}
 	opts := harness.Options{Model: model, Effort: tr.effort, Dir: dir, ReadOnly: readOnly, Env: e.childEnv(name, model), Args: p.Args}
-	if keyModel != "" || tr.effort != "" {
-		if keyModel == "" {
-			keyModel = p.Model
-		}
-		sessionKey = turnSessionKey(name, keyModel, tr.effort)
+	if tr.effort != "" && keyModel == "" {
+		keyModel = p.Model
 	}
+	scope := p.SessionScope
+	if scope == "" {
+		scope = "conversation"
+	}
+	sessionKey := turnSessionKey(name, tr.convID, scope, keyModel, tr.effort)
 
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	unlock, err := e.lockSession(ctx, spec, sessionKey, dir)
+	unlock, err := e.lockSession(ctx, name, dir)
 	if err != nil {
 		return harness.Reply{}, err
 	}
@@ -677,7 +764,11 @@ func (e *Engine) turn(ctx context.Context, release *func(), tr turnRequest, buil
 	}
 	if ok && spec.SupportsContinuity() {
 		opts.SessionID = sid
-		rep, err := h.Continue(ctx, build(dir, readOnly), opts)
+		prompt, err := build(dir, readOnly)
+		if err != nil {
+			return harness.Reply{}, err
+		}
+		rep, err := h.Continue(ctx, prompt, opts)
 		if err == nil {
 			e.turnCost(ctx, spec, sid, true, &rep)
 			return rep, nil
@@ -687,7 +778,11 @@ func (e *Engine) turn(ctx context.Context, release *func(), tr turnRequest, buil
 		}
 	}
 	opts.SessionID = newUUID()
-	rep, err := h.Start(ctx, build(dir, readOnly), opts)
+	prompt, err := build(dir, readOnly)
+	if err != nil {
+		return harness.Reply{}, err
+	}
+	rep, err := h.Start(ctx, prompt, opts)
 	if err != nil {
 		return rep, err
 	}
@@ -695,7 +790,7 @@ func (e *Engine) turn(ctx context.Context, release *func(), tr turnRequest, buil
 	if sid == "" && spec.Session == "arg" {
 		sid = opts.SessionID
 	}
-	if sid != "" {
+	if sid != "" && (!tr.ephemeral || scope != "conversation") {
 		_ = e.st.SetSession(ctx, sessionKey, dir, sid)
 	}
 	e.turnCost(ctx, spec, sid, false, &rep)
@@ -714,17 +809,8 @@ func (e *Engine) turnCost(ctx context.Context, spec harness.Spec, sessionID stri
 	}
 }
 
-// lockSession makes turns that share a harness session run one at a time, even
-// across processes: two turns starting a session at once would each store their
-// own and the last writer would orphan the other. A turn that finds the session
-// busy waits for it, inside its own timeout and still cancellable. The lock is a
-// lease in the store, refreshed while the turn runs, so a process that dies
-// stops holding it after a few missed polls. Harnesses with no session
-// continuity have nothing to lose and are not serialized.
-func (e *Engine) lockSession(ctx context.Context, spec harness.Spec, key, dir string) (func(), error) {
-	if !spec.SupportsContinuity() {
-		return func() {}, nil
-	}
+// lockSession serializes turns for one participant and directory across processes.
+func (e *Engine) lockSession(ctx context.Context, key, dir string) (func(), error) {
 	lockKey, holder := key+"\x00"+dir, store.NewID("lck")
 	for {
 		got, err := e.st.AcquireLock(ctx, lockKey, holder, time.Now().Add(-e.staleAfter))
@@ -796,8 +882,8 @@ func (e *Engine) freshHistory(ctx context.Context, convID, questionID string, sn
 	return out
 }
 
-func (e *Engine) participantDir(name string) string {
-	dir := e.cfg.Participants[name].Dir
+func (e *Engine) participantDirIn(cfg config.Config, name string) string {
+	dir := cfg.Participants[name].Dir
 	if dir == "" {
 		dir = "."
 	}
@@ -807,8 +893,8 @@ func (e *Engine) participantDir(name string) string {
 	return dir
 }
 
-func (e *Engine) readOnly(name string, callerWantsWrite bool) bool {
-	return e.cfg.Participants[name].ReadOnly() || !callerWantsWrite
+func (e *Engine) readOnlyIn(cfg config.Config, name string, callerWantsWrite bool) bool {
+	return cfg.Participants[name].ReadOnly() || !callerWantsWrite
 }
 
 func (e *Engine) childEnv(name, model string) []string {
@@ -817,25 +903,27 @@ func (e *Engine) childEnv(name, model string) []string {
 		"PARLEY_DEPTH=" + strconv.Itoa(e.depth+1),
 		"PARLEY_CHAIN=" + strings.Join(chain, ","),
 		"PARLEY_IDENTITY=" + name,
+		"PARLEY_PARTICIPANT=" + name,
 		"PARLEY_MODEL=" + model,
 	}
 }
 
-func (e *Engine) guard(name string) error {
+func (e *Engine) guard(cfg config.Config, name string) error {
 	for _, c := range e.chain {
 		if c == name {
-			return fmt.Errorf("%w: %s already took part in this chain (%s)", ErrLoop, name, strings.Join(append(e.chain, name), " -> "))
+			chain := append(append([]string{}, e.chain...), name)
+			return fmt.Errorf("%w: %s already took part in this chain (%s)", ErrLoop, name, strings.Join(chain, " -> "))
 		}
 	}
-	if e.depth >= e.cfg.MaxDepth {
+	if e.depth >= cfg.MaxDepth {
 		return fmt.Errorf("%w: depth %d", ErrDepth, e.depth)
 	}
 	return nil
 }
 
-func (e *Engine) names() []string {
-	out := make([]string, 0, len(e.cfg.Participants))
-	for n := range e.cfg.Participants {
+func (e *Engine) names(cfg config.Config) []string {
+	out := make([]string, 0, len(cfg.Participants))
+	for n := range cfg.Participants {
 		out = append(out, n)
 	}
 	sort.Strings(out)
@@ -853,8 +941,8 @@ func firstLine(s string) string {
 	if i := strings.IndexByte(s, '\n'); i > 0 {
 		s = s[:i]
 	}
-	if len(s) > 90 {
-		s = s[:90] + "…"
+	if utf8.RuneCountInString(s) > 90 {
+		s = string([]rune(s)[:90]) + "…"
 	}
 	return strings.TrimSpace(s)
 }

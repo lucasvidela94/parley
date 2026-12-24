@@ -55,6 +55,15 @@ func Bin() (string, error) {
 	return p, nil
 }
 
+func Available() bool {
+	bin, err := Bin()
+	if err != nil {
+		return false
+	}
+	_, err = exec.LookPath(bin)
+	return err == nil
+}
+
 func run(ctx context.Context, bin string, args []string) ([]byte, []byte, int, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	var out, errb bytes.Buffer

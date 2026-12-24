@@ -57,7 +57,8 @@ func TestUsageMarkdownKeepsTokensAndCostsApart(t *testing.T) {
 		"2/32 (cache 9000/17079)",
 		"1 reported none",
 		"do not add up",
-		"messages include questions",
+		"questions and replies are split by role",
+		"unknown",
 	} {
 		if !strings.Contains(md, want) {
 			t.Fatalf("missing %q in:\n%s", want, md)

@@ -133,7 +133,7 @@ func (c *Client) Install(ctx context.Context, rel Release, target string) error 
 	defer func() { _ = os.Remove(tmpName) }()
 	defer func() { _ = tmp.Close() }()
 
-	if err := extract(asset.Name(), BinaryName(), tmp); err != nil {
+	if err := extract(asset.Name(), rel.Asset, BinaryName(), tmp); err != nil {
 		return err
 	}
 	if err := tmp.Close(); err != nil {
@@ -160,6 +160,9 @@ func IsNewer(current, latest string) bool {
 		if l[i] != c[i] {
 			return l[i] > c[i]
 		}
+	}
+	if strings.Contains(current, "-0.") && !strings.ContainsAny(latest, "-+") {
+		return true
 	}
 	return false
 }
@@ -272,9 +275,9 @@ func (c *Client) download(ctx context.Context, url string, dst io.Writer) (strin
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func extract(assetPath, want string, out io.Writer) error {
+func extract(assetPath, assetName, want string, out io.Writer) error {
 	switch {
-	case strings.HasSuffix(assetPath, ".zip"):
+	case strings.HasSuffix(assetName, ".zip"):
 		return extractZip(assetPath, want, out)
 	default:
 		return extractTarGz(assetPath, want, out)

@@ -40,6 +40,7 @@ type fake struct {
 	// "GATE" in a script holds the call until gate is closed, and announces it
 	// on entered; active/maxActive count harness calls running at once.
 	gate      chan struct{}
+	gateReply string
 	entered   chan struct{}
 	active    int
 	maxActive int
@@ -76,6 +77,9 @@ func (f *fake) reply(ctx context.Context, prompt string, o harness.Options, cont
 		f.entered <- struct{}{}
 		<-f.gate
 		out = "gated"
+		if f.gateReply != "" {
+			out = f.gateReply
+		}
 	case out == "BLOCK":
 		close(f.running)
 		<-ctx.Done()
@@ -297,7 +301,7 @@ func TestDepthGuard(t *testing.T) {
 func TestSendRetriesFreshSession(t *testing.T) {
 	env := newTestEngine(t, map[string][]string{"claude": {"ERR:No conversation found with session ID abc", "fresh answer"}})
 	dir, _ := os.Getwd()
-	env.e.cfg.Participants["claude"] = config.Participant{Harness: "claude", Dir: dir}
+	env.e.cfg.Participants["claude"] = config.Participant{Harness: "claude", Dir: dir, SessionScope: "directory"}
 	if err := env.e.st.SetSession(context.Background(), "claude", dir, "abc"); err != nil {
 		t.Fatal(err)
 	}
@@ -781,7 +785,7 @@ func TestTheQuestionCarriesTheModelTheCallerDeclared(t *testing.T) {
 		t.Fatalf("the question must carry the declared model: %+v", msgs)
 	}
 	md := func() string { v, _ := env.e.Read(ctx, id); return v.Markdown() }()
-	if !strings.Contains(md, "### opencode · deepseek-v4.1-flash (declared)") {
+	if !strings.Contains(md, "### opencode (asking) · deepseek-v4.1-flash (declared)") {
 		t.Fatalf("a declared model must be marked as such:\n%s", md)
 	}
 	if !strings.Contains(md, "### opencode · claude-sonnet-5-5") || strings.Contains(md, "claude-sonnet-5-5 (declared)") {
@@ -937,6 +941,7 @@ func TestAnExistingSessionWithoutABaselineRecordsNoCost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	env.e.cfg.Participants["claude"] = config.Participant{Harness: "claude", Dir: dir, SessionScope: "directory"}
 	if err := env.e.st.SetSession(ctx, "claude", dir, "sid_old"); err != nil {
 		t.Fatal(err)
 	}
@@ -1338,8 +1343,12 @@ func TestEffortNeedsAHarnessThatDeclaresIt(t *testing.T) {
 func TestEffortGetsItsOwnSession(t *testing.T) {
 	env := newTestEngine(t, map[string][]string{"claude": {"a", "b", "c"}})
 	ctx := context.Background()
+	view, err := env.e.Open(ctx, "effort", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, effort := range []string{"high", "high", "low"} {
-		if _, err := env.e.Send(ctx, SendRequest{To: "claude", Message: "q", Effort: effort}); err != nil {
+		if _, err := env.e.Send(ctx, SendRequest{ConversationID: view.Conversation.ID, To: "claude", Message: "q", Effort: effort}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1356,9 +1365,14 @@ func TestEffortSessionKeysDoNotCollide(t *testing.T) {
 	env := newTestEngine(t, map[string][]string{"claude": {"a", "b", "c", "d", "e", "f"}})
 	ctx := context.Background()
 	env.e.cfg.Participants["pinned"] = config.Participant{Harness: "claude", Model: "cfg/model"}
+	view, err := env.e.Open(ctx, "keys", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := view.Conversation.ID
 	send := func(model, effort string) {
 		t.Helper()
-		if _, err := env.e.Send(ctx, SendRequest{To: "pinned", Message: "q", Model: model, Effort: effort}); err != nil {
+		if _, err := env.e.Send(ctx, SendRequest{ConversationID: id, To: "pinned", Message: "q", Model: model, Effort: effort}); err != nil {
 			t.Fatal(err)
 		}
 	}

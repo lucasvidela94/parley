@@ -19,6 +19,7 @@ import (
 func TestSetupSkillsOnlyRefreshesTheSkill(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	cfgPath := filepath.Join(home, "parley-config.json")
 	t.Setenv("PARLEY_CONFIG", cfgPath)
 	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o750); err != nil {
@@ -43,6 +44,7 @@ func TestSetupSkillsOnlyRefreshesTheSkill(t *testing.T) {
 func TestInstallSkillFilesReportsSuccess(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o750); err != nil {
 		t.Fatal(err)
 	}

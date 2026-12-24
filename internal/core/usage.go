@@ -72,9 +72,12 @@ func (u Usage) Markdown() string {
 		return b.String()
 	}
 	w := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "participant\tmodel\tsource\tmessages\tfailed\tcost\treported\ttokens in/out")
 	var noCost int
-	for _, r := range u.Rows {
+	row := func(r store.UsageRow) string {
+		role := r.Role
+		if role == "" {
+			role = "unknown"
+		}
 		model := r.Model
 		if model == "" {
 			model = "(unknown)"
@@ -100,11 +103,15 @@ func (u Usage) Markdown() string {
 				tokens += fmt.Sprintf(" (cache %d/%d)", r.CacheReadTokens, r.CacheWriteTokens)
 			}
 		}
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\n", r.Participant, model, source, r.Messages, r.Failed, cost, reported, tokens)
+		return fmt.Sprintf("%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\n", r.Participant, role, model, source, r.Messages, r.Failed, cost, reported, tokens)
+	}
+	_, _ = fmt.Fprintln(w, "participant\trole\tmodel\tsource\tmessages\tfailed\tcost\treported\ttokens in/out")
+	for i := range u.Rows {
+		_, _ = fmt.Fprint(w, row(u.Rows[i]))
 	}
 	_ = w.Flush()
 	fmt.Fprintf(&b, "\ncost: $%.2f over %d rows; %d reported none\n", u.CostUSD, len(u.Rows), noCost)
 	b.WriteString("tokens are per harness and do not add up across rows\n")
-	b.WriteString("messages include questions written from this side: the store does not record which messages are replies\n")
+	b.WriteString("questions and replies are split by role; unknown means a row recorded before roles existed\n")
 	return b.String()
 }

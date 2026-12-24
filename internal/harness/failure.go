@@ -91,6 +91,9 @@ func (s Spec) objectError(obj map[string]any) string {
 		return "the harness reported an error"
 	}
 	if s.ErrorEventType != "" && strAt(obj, "type") == s.ErrorEventType {
+		if raw, err := json.Marshal(obj); err == nil && len(raw) > 0 {
+			return tail(string(raw), 800)
+		}
 		return "the harness reported an error"
 	}
 	return ""

@@ -19,14 +19,14 @@ func TestRender(t *testing.T) {
 			name: "claude read-only with a model", harness: "claude",
 			o: Options{SessionID: "uuid-1", Model: "opus", ReadOnly: true},
 			want: []string{"-p", "--session-id", "uuid-1", "--output-format", "json",
-				"--permission-mode", "plan", "--disallowedTools", "Write,Edit,MultiEdit,NotebookEdit",
+				"--permission-mode", "plan", "--tools", "Read,Grep,Glob", "--strict-mcp-config",
 				"--model", "opus"},
 		},
 		{
 			name: "claude with an effort tier", harness: "claude",
 			o: Options{SessionID: "uuid-1", Model: "opus", Effort: "medium", ReadOnly: true},
 			want: []string{"-p", "--session-id", "uuid-1", "--output-format", "json",
-				"--permission-mode", "plan", "--disallowedTools", "Write,Edit,MultiEdit,NotebookEdit",
+				"--permission-mode", "plan", "--tools", "Read,Grep,Glob", "--strict-mcp-config",
 				"--model", "opus", "--effort", "medium"},
 		},
 		{
@@ -37,8 +37,8 @@ func TestRender(t *testing.T) {
 		{
 			name: "opencode continue: flags before the prompt", harness: "opencode", cont: true,
 			o: Options{SessionID: "ses_1", Model: "opencode-go/kimi-k3", ReadOnly: true, Args: []string{"--variant", "high"}},
-			want: []string{"run", "--session", "ses_1", "--format", "json",
-				"--agent", "plan", "--model", "opencode-go/kimi-k3", "--variant", "high", "hola"},
+			want: []string{"run", "--standalone", "--session", "ses_1", "--format", "json",
+				"--agent", "parley-readonly", "--model", "opencode-go/kimi-k3", "--variant", "high", "hola"},
 		},
 		{
 			name: "codex resume read-only uses the config override", harness: "codex", cont: true,

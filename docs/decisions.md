@@ -404,3 +404,83 @@ Evidence for the failure modes: `hc send` waits out a person's draft and refuses
 unless forced, but `Terminal.keep` can recover a lost terminal with a shell and `send` presses
 Enter, so a stale endpoint can execute the pointer; the atomicity of `hc send --if` is not
 documented. The pointer must be short, fixed and never the peer's text (D14); never `--force`.
+
+## D30 — Read-only is labelled by what each flag actually blocks
+**Decided (after a review against opencode 2.6.6 and claude 2.1.354).** The previous README and
+SECURITY claimed read-only in general, but OpenCode's `plan` agent resolved `*` to allow (shell
+and MCP open), and Claude's plan mode still exposed Bash and MCP servers. Each built-in spec now
+uses the closest supported restriction and declares `read_only_note`; `participants` prints that
+label and never says `read_only` without qualification:
+- Claude: `--permission-mode plan --tools Read,Grep,Glob --strict-mcp-config` (built-in tools only
+  read/grep/glob, no MCP; user hooks are outside the flag and untested).
+- OpenCode: `--standalone --agent parley-readonly` with a deny-by-default agent passed through
+  `read_only_env.OPENCODE_CONFIG_CONTENT` (allows read/grep/glob, denies `.env` reads and `*`).
+  Canary turn 2026-12-24 passed (only read/grep/glob exposed; no file written).
+- Codex: sandbox blocks filesystem writes, MCP not covered. Cursor, Pi, omp and Hermes keep
+  their flags with unverified notes.
+Claude canary turn 2026-12-24 passed (Write disabled, no shell); user hooks remain untested.
+A spec can declare `read_only_env` and `read_only_note`; inline specs merge those fields too.
+An override that changes `bin`, `start`, `continue`, `read_only_args` or `read_only_env` without
+its own note replaces the label with `custom flags, unverified`; participant `args` do the same
+with `custom args, unverified`, because they append after the read-only flags. Custom inline
+specs without `read_only_args` still show `not enforced`.
+
+## D31 — Session scope defaults to the conversation
+**Decided (changes D3/D15).** Sessions were keyed by `(participant, directory)`, so a new
+"independent" review resumed an earlier conversation's harness context. The default is now
+`session_scope: "conversation"`: the conversation id is part of the session key and ephemeral
+sends always start fresh. `"session_scope": "directory"` keeps the legacy key and old rows for
+participants that need cross-conversation memory. The turn lock is keyed by participant and
+directory, not session key, so two conversation-scoped write turns never edit the same tree at
+once. `parley session reset <name>` clears all scopes for that participant.
+
+## D32 — Questions and replies carry a role; nested callers carry their participant name
+**Decided.** Author names can collide (setup registers `opencode` as identity while the
+auto-detected participant is also `opencode`). `messages.role` records `question` or `reply`
+(`note` and legacy unknown stay empty), `read`/history show `(asking)`, and `usage` groups by
+role. Existing rows are backfilled once when the column is added: failures, cost, tokens or a
+configured/override/reported model become replies; declared-model rows become questions; the
+first author of a multi-author conversation becomes question; the rest stay unknown (D26's old
+count without role is not comparable). `childEnv` also passes `PARLEY_PARTICIPANT`; a nested
+`parley mcp` (depth > 0) prefers it over the fixed registration `PARLEY_IDENTITY`.
+
+## D33 — OpenCode runs standalone
+**Decided (issue found in review).** `opencode run` through the shared background service did
+not give its `parley mcp` child `PARLEY_CHAIN`/`PARLEY_DEPTH`, and killing the CLI did not
+necessarily stop the turn in the service. `Start`/`Continue` now pass `--standalone`; observed
+that the child receives the guards and the process tree dies on cancellation, and that two
+standalone runs with the same `--session` keep the session id while `session export` reports
+the model. Cost is private server startup time. An HTTP API adapter over the v2 service is
+deferred; prompt-argument size is checked before a spend and again after waiting for the lock
+(128 KiB, 30 KiB on Windows) so argv cannot fail after a turn was recorded.
+
+## D34 — MCP server is concurrent and cancels
+**Decided.** `Serve` runs each request in a goroutine with a per-request context, serializes
+writes, handles `notifications/cancelled` (no response for a cancelled request), answers `ping`
+mid-turn, and cancels all in-flight contexts when stdin closes. `initialize` returns a supported
+protocol version instead of echoing any string. Engine config reads use a snapshot under an
+RWMutex so reloads race neither sends nor concurrent tools. Argument types are validated
+against each tool's schema (string/integer/boolean, unknown keys rejected) instead of coercing
+`"6"` to zero. `live_*` tools are listed only when `parley-live` is executable.
+
+## D35 — Setup preserves OpenCode settings; spec JSON keeps explicit empties
+**Decided.** `patchOpencode` merges into an existing `servers.parley` entry (updating type,
+command and missing identity; preserving `pool`, `timeout`, environment keys and other servers),
+keeps the first `.bak` and writes rotated `.bak-YYYYMMDD-HHMMSS` backups for later edits, writes
+atomically, and resolves `$XDG_CONFIG_HOME`/`~/.config` for both config and skill paths. `Spec.MarshalJSON` keeps explicit empty non-nil slices/maps such as
+`read_only_args: []` so Save/Load cannot silently restore the harness's built-in restriction.
+`config.merge` now copies every spec field including cache paths, `cost_cumulative`,
+`session_model_*`, `read_only_env` and `read_only_note`.
+
+## D36 — Store privacy, history truncation, Windows zip
+**Decided.** The store directory is created `0700` and only chmodded when parley created it or it
+is the default store directory; an existing unrelated directory is left untouched. The DB file is
+`0600`. Role migration records completion with `PRAGMA user_version = 2`, so an interrupted
+backfill retries on the next open. History truncation works on whole messages and valid UTF-8
+boundaries (a single oversized newest message is cut with a marker). `parley update` chooses zip
+vs tar.gz from the release asset name rather than the temp download name, fixing Windows.
+`go install` builds resolve clean tagged versions from Go build info, while `+dirty` and
+pseudo-versions stay development builds. OpenCode error events keep their JSON body in failure
+text. `ReadOnly` tests cover these; OpenCode and Claude read-only canary turns passed on
+2026-12-24 (Claude user hooks remain untested). `list` defaults to the current directory and
+offers `--all`/`all=true` for every directory.

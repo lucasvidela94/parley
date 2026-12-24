@@ -2,7 +2,9 @@ package core
 
 import (
 	"fmt"
+	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/lucasvidela94/parley/internal/store"
 )
@@ -41,7 +43,7 @@ func renderPrompt(in promptInput) string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, `You are connected through parley, a channel between different coding agent harnesses.
-You are %q. %q is writing to you. Working directory: %s.
+You are %q. %q is writing to you (asking). Working directory: %s.
 Mode: %s.
 
 Rules:
@@ -59,12 +61,12 @@ Rules:
 		b.WriteString("\n\nCONTEXT\n")
 		b.WriteString(c)
 	}
-	fmt.Fprintf(&b, "\n\nMESSAGE FROM %s\n%s\n", in.identity, strings.TrimSpace(in.message))
+	fmt.Fprintf(&b, "\n\nMESSAGE FROM %s (asking)\n%s\n", in.identity, strings.TrimSpace(in.message))
 	return b.String()
 }
 
 func historyText(msgs []store.Message) string {
-	var b strings.Builder
+	var blocks []string
 	for i := range msgs {
 		m := &msgs[i]
 		if m.Kind == "error" {
@@ -73,13 +75,57 @@ func historyText(msgs []store.Message) string {
 		label := m.Author
 		if m.Kind == "note" {
 			label += " (note)"
+		} else if m.Role == "question" {
+			label += " (asking)"
 		}
-		fmt.Fprintf(&b, "\n[%s]\n%s\n", label, strings.TrimSpace(m.Body))
+		blocks = append(blocks, fmt.Sprintf("\n[%s]\n%s\n", label, strings.TrimSpace(m.Body)))
 	}
-	out := b.String()
+	if len(blocks) == 0 {
+		return ""
+	}
 	const limit = 16000
-	if len(out) <= limit {
-		return strings.TrimSpace(out)
+	const marker = "… (truncated) …"
+	var kept []string
+	total := 0
+	dropped := false
+	inlineMarker := false
+	for i := len(blocks) - 1; i >= 0; i-- {
+		block := blocks[i]
+		if total+len(block) <= limit {
+			kept = append(kept, block)
+			total += len(block)
+			continue
+		}
+		if len(kept) == 0 {
+			room := limit - len(marker) - 2
+			if room < 0 {
+				room = 0
+			}
+			kept = append(kept, headUTF8(strings.TrimSpace(block), room)+"\n"+marker+"\n")
+			inlineMarker = true
+		} else {
+			dropped = true
+		}
+		break
 	}
-	return "… (truncated) …\n" + out[len(out)-(limit-20):]
+	slices.Reverse(kept)
+	out := strings.TrimSpace(strings.Join(kept, ""))
+	if dropped && !inlineMarker {
+		out = marker + "\n" + out
+	}
+	return out
+}
+
+func headUTF8(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if len(s) <= n {
+		return s
+	}
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }

@@ -2,6 +2,7 @@ package update
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -124,6 +125,62 @@ func TestInstallReplacesBinary(t *testing.T) {
 	}
 }
 
+func TestExtractChoosesZipFromTheReleaseAssetName(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("parley.exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("windows binary")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), ".parley-download-123")
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := extract(path, "parley_windows_amd64.zip", "parley.exe", &out); err != nil {
+		t.Fatalf("zip was read as gzip: %v", err)
+	}
+	if out.String() != "windows binary" {
+		t.Fatalf("%q", out.String())
+	}
+}
+
+func TestInstallUsesReleaseAssetNameForZip(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("parley")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("zip binary")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	asset := buf.Bytes()
+	sum := sha256.Sum256(asset)
+	srv, c := server(t, fixture{asset: asset, checksum: hex.EncodeToString(sum[:])})
+	rel := Release{Tag: "v9.0.0", Asset: "parley_windows_amd64.zip", URL: srv.URL + "/dl/asset", SHA256: hex.EncodeToString(sum[:])}
+	target := filepath.Join(t.TempDir(), "parley")
+	if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Install(context.Background(), rel, target); err != nil {
+		t.Fatalf("Install with zip asset: %v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "zip binary" {
+		t.Fatalf("%q %v", got, err)
+	}
+}
+
 func TestInstallRejectsBadChecksum(t *testing.T) {
 	asset := tarGz(t, "parley", "tampered")
 	_, c := server(t, fixture{asset: asset, checksum: "0000000000000000000000000000000000000000000000000000000000000000", withAsset: true})
@@ -169,6 +226,7 @@ func TestIsNewer(t *testing.T) {
 		{"0.1.0", "v0.1.0", false},
 		{"dev", "v0.1.0", true},
 		{"v1.0.0-rc1", "v1.0.0", false},
+		{"v1.0.1-0.20261224120000-abcdef123456", "v1.0.1", true},
 	}
 	for _, c := range cases {
 		if got := IsNewer(c.current, c.latest); got != c.want {

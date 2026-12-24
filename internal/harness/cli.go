@@ -55,6 +55,9 @@ func (c *CLI) run(ctx context.Context, args []string, prompt string, o Options) 
 		cmd.Dir = o.Dir
 	}
 	cmd.Env = append(os.Environ(), o.Env...)
+	if o.ReadOnly {
+		cmd.Env = append(cmd.Env, envPairs(c.spec.ReadOnlyEnv)...)
+	}
 	if c.spec.Prompt == "stdin" {
 		cmd.Stdin = strings.NewReader(prompt)
 	}
@@ -174,6 +177,22 @@ func classify(ctx context.Context) error {
 		return fmt.Errorf("cancelled: %w", context.Cause(ctx))
 	}
 	return nil
+}
+
+func envPairs(env map[string]string) []string {
+	if len(env) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+env[k])
+	}
+	return out
 }
 
 func tail(s string, n int) string {

@@ -10,12 +10,21 @@ harness involved and a minimal reproduction.
 
 ## What the tool guarantees
 
-- **Read-only by default.** A consulted agent cannot edit files unless the call passes
-  `write=true` and its participant config allows `permission: "write"`.
+- **Read-only by default, at the harness level.** A consulted agent runs with the harness's
+  read-only flag unless the call passes `write=true` and its participant config allows
+  `permission: "write"`. What the flag blocks differs by harness (tool allowlist, agent rules
+  or sandbox); `parley participants` shows the per-harness label, and README has the table. It
+  is not an OS sandbox, and user hooks or prompt-injected instructions are outside that flag.
+  Prompt content is treated as untrusted input; see D14 in `docs/decisions.md`.
 - **No inherited authority.** An incoming message never grants tools or permissions the
   participant did not already have.
 - **Bounded recursion.** `PARLEY_CHAIN` and `PARLEY_DEPTH` stop A→B→A loops before tokens
-  are spent.
+  are spent. OpenCode runs `--standalone` so its MCP child inherits the guards instead of
+  losing them in the shared background service.
+- **Private local state.** The config is written `0600`. The store file is `0600`; the store
+  directory is created `0700` and tightened only when parley manages the default directory, so a
+  store placed in a shared directory does not change that directory's mode. Prompts and
+  transcripts still live there in plain text.
 - **Verified updates.** `parley update` downloads from GitHub Releases, checks the sha256
   from `checksums.txt`, and refuses an archive entry larger than 256 MiB. Releases also
   carry a Sigstore signature of `checksums.txt` (`checksums.txt.sigstore.json`) that you can

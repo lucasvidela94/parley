@@ -6,6 +6,35 @@ import (
 	"time"
 )
 
+func TestUsageSplitsQuestionsFromRepliesByRole(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	c := Conversation{ID: NewID("cnv"), Topic: "t", Status: "open", CreatedAt: time.Now().UTC()}
+	if err := s.CreateConversation(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []Message{
+		{Author: "opencode", Role: "question", Kind: "message", Model: "declared-model", ModelSource: "declared", Body: "q"},
+		{Author: "opencode", Role: "reply", Kind: "message", CostUSD: 0.2, Body: "a"},
+	} {
+		m.ConversationID = c.ID
+		if err := s.AddMessage(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := s.Usage(ctx, time.Time{})
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("%+v %v", rows, err)
+	}
+	roles := map[string]int{}
+	for _, r := range rows {
+		roles[r.Role]++
+	}
+	if roles["question"] != 1 || roles["reply"] != 1 {
+		t.Fatalf("roles not split: %+v", rows)
+	}
+}
+
 func TestUsageGroupsByParticipantAndModel(t *testing.T) {
 	s := openTemp(t)
 	ctx := context.Background()

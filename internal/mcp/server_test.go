@@ -1,9 +1,11 @@
 package mcp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +32,23 @@ func (f *fakeH) Start(ctx context.Context, p string, o harness.Options) (harness
 func (f *fakeH) Continue(ctx context.Context, p string, o harness.Options) (harness.Reply, error) {
 	f.lastModel = o.Model
 	return harness.Reply{Text: f.answer}, nil
+}
+
+type blockingH struct {
+	started   chan struct{}
+	cancelled chan struct{}
+}
+
+func (b *blockingH) Name() string       { return "fake" }
+func (b *blockingH) Spec() harness.Spec { return harness.Spec{Bin: "fake"} }
+func (b *blockingH) Start(ctx context.Context, p string, o harness.Options) (harness.Reply, error) {
+	close(b.started)
+	<-ctx.Done()
+	close(b.cancelled)
+	return harness.Reply{}, ctx.Err()
+}
+func (b *blockingH) Continue(ctx context.Context, p string, o harness.Options) (harness.Reply, error) {
+	return b.Start(ctx, p, o)
 }
 
 func newEngine(t *testing.T) *core.Engine {
@@ -84,7 +103,63 @@ esac
 	}
 }
 
+func withLiveBin(t *testing.T) {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "parley-live")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PARLEY_LIVE_BIN", bin)
+}
+
+func serveLines(t *testing.T, s *Server, input string, responses int) []string {
+	t.Helper()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	var logs bytes.Buffer
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(context.Background(), inR, outW, &logs) }()
+	go func() {
+		_, _ = io.WriteString(inW, input)
+	}()
+	reader := bufio.NewReader(outR)
+	lines := make([]string, 0, responses)
+	deadline := time.After(5 * time.Second)
+	for len(lines) < responses {
+		type result struct {
+			line string
+			err  error
+		}
+		ch := make(chan result, 1)
+		go func() {
+			line, err := reader.ReadString('\n')
+			ch <- result{line, err}
+		}()
+		select {
+		case r := <-ch:
+			if r.err != nil {
+				t.Fatalf("read response: %v\n%s", r.err, logs.String())
+			}
+			lines = append(lines, strings.TrimSpace(r.line))
+		case <-deadline:
+			t.Fatalf("timed out after %d/%d responses\n%s", len(lines), responses, logs.String())
+		}
+	}
+	_ = inW.Close()
+	_ = outR.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after stdin closed")
+	}
+	return lines
+}
+
 func TestServe(t *testing.T) {
+	withLiveBin(t)
 	e := newEngine(t)
 	in := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
@@ -93,39 +168,38 @@ func TestServe(t *testing.T) {
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"send_message","arguments":{"to":"claude","message":"hi"}}}`,
 		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"participants","arguments":{}}}`,
 	}, "\n") + "\n"
-
-	var out, logs bytes.Buffer
-	if err := New(e, "test").Serve(context.Background(), strings.NewReader(in), &out, &logs); err != nil {
-		t.Fatal(err)
-	}
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 4 {
-		t.Fatalf("expected 4 responses (notifications get no reply): %d\n%s", len(lines), out.String())
+	lines := serveLines(t, New(e, "test"), in, 4)
+	byID := map[string]json.RawMessage{}
+	for _, line := range lines {
+		var env struct {
+			ID     json.RawMessage `json:"id"`
+			Result json.RawMessage `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(line), &env); err != nil {
+			t.Fatal(err)
+		}
+		byID[string(env.ID)] = env.Result
 	}
 
 	var init struct {
-		Result struct {
-			ProtocolVersion string                `json:"protocolVersion"`
-			ServerInfo      struct{ Name string } `json:"serverInfo"`
-		} `json:"result"`
+		ProtocolVersion string
+		ServerInfo      struct{ Name string }
 	}
-	if err := json.Unmarshal([]byte(lines[0]), &init); err != nil {
+	if err := json.Unmarshal(byID["1"], &init); err != nil {
 		t.Fatal(err)
 	}
-	if init.Result.ProtocolVersion != "2025-06-18" || init.Result.ServerInfo.Name != "parley" {
-		t.Fatalf("%+v", init.Result)
+	if init.ProtocolVersion != "2025-06-18" || init.ServerInfo.Name != "parley" {
+		t.Fatalf("%+v", init)
 	}
 
 	var list struct {
-		Result struct {
-			Tools []struct{ Name string } `json:"tools"`
-		} `json:"result"`
+		Tools []struct{ Name string }
 	}
-	if err := json.Unmarshal([]byte(lines[1]), &list); err != nil {
+	if err := json.Unmarshal(byID["2"], &list); err != nil {
 		t.Fatal(err)
 	}
 	names := map[string]bool{}
-	for _, tool := range list.Result.Tools {
+	for _, tool := range list.Tools {
 		names[tool.Name] = true
 	}
 	for _, want := range []string{"participants", "open_conversation", "send_message", "read_conversation", "close_conversation", "usage", "live_list", "live_ask"} {
@@ -135,28 +209,24 @@ func TestServe(t *testing.T) {
 	}
 
 	var call struct {
-		Result struct {
-			Content []struct{ Text string } `json:"content"`
-			IsError bool                    `json:"isError"`
-		} `json:"result"`
+		Content []struct{ Text string }
+		IsError bool
 	}
-	if err := json.Unmarshal([]byte(lines[2]), &call); err != nil {
+	if err := json.Unmarshal(byID["3"], &call); err != nil {
 		t.Fatal(err)
 	}
-	if call.Result.IsError || !strings.HasPrefix(call.Result.Content[0].Text, "answer") {
-		t.Fatalf("%+v", call.Result)
+	if call.IsError || !strings.HasPrefix(call.Content[0].Text, "answer") {
+		t.Fatalf("%+v", call)
 	}
 
 	var parts struct {
-		Result struct {
-			Content []struct{ Text string } `json:"content"`
-		} `json:"result"`
+		Content []struct{ Text string }
 	}
-	if err := json.Unmarshal([]byte(lines[3]), &parts); err != nil {
+	if err := json.Unmarshal(byID["4"], &parts); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(parts.Result.Content[0].Text, "(claude,") {
-		t.Fatalf("participants does not show the harness: %s", parts.Result.Content[0].Text)
+	if !strings.Contains(parts.Content[0].Text, "(claude,") {
+		t.Fatalf("participants does not show the harness: %s", parts.Content[0].Text)
 	}
 }
 
@@ -290,14 +360,189 @@ func TestReadPagesAndCloseConfirms(t *testing.T) {
 	}
 }
 
-func TestUnknownMethod(t *testing.T) {
-	e := newEngine(t)
-	var out, logs bytes.Buffer
-	in := `{"jsonrpc":"2.0","id":1,"method":"nope"}` + "\n"
-	if err := New(e, "test").Serve(context.Background(), strings.NewReader(in), &out, &logs); err != nil {
+func TestValidateToolArgumentsRejectsWrongTypesAndUnknownKeys(t *testing.T) {
+	s := New(newEngine(t), "test")
+	for _, raw := range []string{
+		`{"name":"open_conversation","arguments":{"topic":"t","max_turns":"6"}}`,
+		`{"name":"read_conversation","arguments":{"id":"cnv_x","limit":1.5}}`,
+		`{"name":"send_message","arguments":{"to":"claude","message":"hi","bogus":1}}`,
+		`{"name":"send_message","arguments":{"message":"hi"}}`,
+		`{"name":"send_message","arguments":{"to":null,"message":"hi"}}`,
+	} {
+		resp := s.call(context.Background(), json.RawMessage(raw))
+		rawResp, _ := json.Marshal(resp.Result)
+		if !strings.Contains(string(rawResp), `"isError":true`) {
+			t.Fatalf("expected a tool error for %s, got %s", raw, rawResp)
+		}
+	}
+	if err := validateToolArgs("send_message", map[string]any{"to": "claude", "message": "hi", "context": nil}); err != nil {
+		t.Fatalf("optional null argument must be absent: %v", err)
+	}
+}
+
+func TestLiveToolsAreHiddenWithoutTheAdapter(t *testing.T) {
+	t.Setenv("PARLEY_LIVE_BIN", filepath.Join(t.TempDir(), "missing"))
+	list := New(newEngine(t), "test").tools()
+	for _, t0 := range list {
+		if name, _ := t0.(map[string]any)["name"].(string); strings.HasPrefix(name, "live_") {
+			t.Fatalf("live tool %q shown without parley-live", name)
+		}
+	}
+	withLiveBin(t)
+	list = New(newEngine(t), "test").tools()
+	found := false
+	for _, t0 := range list {
+		if name, _ := t0.(map[string]any)["name"].(string); name == "live_ask" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("live_ask hidden even with the adapter available")
+	}
+}
+
+func TestInitializeFallsBackToASupportedProtocolVersion(t *testing.T) {
+	s := New(newEngine(t), "test")
+	resp := s.handle(context.Background(), request{Method: "initialize", Params: json.RawMessage(`{"protocolVersion":"1999-01-01"}`)})
+	raw, _ := json.Marshal(resp.Result)
+	if !strings.Contains(string(raw), `"protocolVersion":"2025-06-18"`) {
+		t.Fatalf("%s", raw)
+	}
+}
+
+func TestPingAnswersMidTurnAndCancelNotificationStopsIt(t *testing.T) {
+	h := &blockingH{started: make(chan struct{}), cancelled: make(chan struct{})}
+	e := newEngineWith(t, h)
+	s := New(e, "test")
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	var logs bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		err := s.Serve(context.Background(), inR, outW, &logs)
+		_ = outW.Close()
+		done <- err
+	}()
+	reader := bufio.NewReader(outR)
+	write := func(line string) {
+		t.Helper()
+		if _, err := io.WriteString(inW, line+"\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"send_message","arguments":{"to":"claude","message":"hi"}}}`)
+	<-h.started
+	write(`{"jsonrpc":"2.0","id":8,"method":"ping"}`)
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("ping response: %v\n%s", err, logs.String())
+	}
+	if !strings.Contains(line, `"id":8`) {
+		t.Fatalf("expected the ping response while the turn was blocked, got %s", line)
+	}
+	write(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}`)
+	select {
+	case <-h.cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancel notification did not stop the turn")
+	}
+	_ = inW.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not finish after client closed stdin")
+	}
+	rest, _ := io.ReadAll(reader)
+	if strings.Contains(string(rest), `"id":7`) {
+		t.Fatalf("a cancelled request must not answer: %s", rest)
+	}
+}
+
+func TestPingBeforeEOFStillAnswers(t *testing.T) {
+	s := New(newEngine(t), "test")
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	var logs bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		err := s.Serve(context.Background(), inR, outW, &logs)
+		_ = outW.Close()
+		done <- err
+	}()
+	if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "-32601") {
-		t.Fatalf("%s", out.String())
+	_ = inW.Close()
+	lineCh := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(outR).ReadString('\n')
+		lineCh <- line
+	}()
+	select {
+	case line := <-lineCh:
+		if !strings.Contains(line, `"id":1`) {
+			t.Fatalf("unexpected ping reply: %q", line)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ping reply was lost after EOF")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not return")
+	}
+}
+
+func TestEOFClientCancelsRunningTurn(t *testing.T) {
+	h := &blockingH{started: make(chan struct{}), cancelled: make(chan struct{})}
+	s := New(newEngineWith(t, h), "test")
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	var logs bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		err := s.Serve(context.Background(), inR, outW, &logs)
+		_ = outW.Close()
+		done <- err
+	}()
+	go func() {
+		_, _ = io.Copy(io.Discard, outR)
+	}()
+	if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"send_message","arguments":{"to":"claude","message":"hi"}}}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-h.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("turn never started")
+	}
+	_ = inW.Close()
+	select {
+	case <-h.cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("closing stdin did not cancel the turn")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not return after stdin closed")
+	}
+}
+
+func TestUnknownMethod(t *testing.T) {
+	e := newEngine(t)
+	in := `{"jsonrpc":"2.0","id":1,"method":"nope"}` + "\n"
+	out := serveLines(t, New(e, "test"), in, 1)
+	if !strings.Contains(out[0], "-32601") {
+		t.Fatalf("%s", out[0])
 	}
 }

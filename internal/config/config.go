@@ -26,10 +26,11 @@ type Participant struct {
 	Model string `json:"model,omitempty"`
 	// Args is extra argv appended after the spec's flags, for anything the
 	// spec does not cover (a variant, a profile, a provider flag).
-	Args       []string      `json:"args,omitempty"`
-	Dir        string        `json:"dir,omitempty"`
-	Permission string        `json:"permission,omitempty"` // read_only (default) | write
-	Spec       *harness.Spec `json:"spec,omitempty"`       // overrides the known harness spec
+	Args         []string      `json:"args,omitempty"`
+	Dir          string        `json:"dir,omitempty"`
+	Permission   string        `json:"permission,omitempty"` // read_only (default) | write
+	SessionScope string        `json:"session_scope,omitempty"`
+	Spec         *harness.Spec `json:"spec,omitempty"` // overrides the known harness spec
 }
 
 type Config struct {
@@ -229,25 +230,36 @@ func locateKey(raw []byte, field string) (int, int, bool) {
 // a harness name, a permission nobody checks, a participant with neither.
 func (c Config) validate() error {
 	for name, p := range c.Participants {
-		if name == "" || strings.TrimSpace(name) != name || strings.ContainsRune(name, ',') || strings.ContainsAny(name, "\x00\n\r\t") {
-			return fmt.Errorf("participant %q: a name cannot be empty, start or end with a space, or contain a comma, newline or tab (the chain is comma-separated)", name)
+		if err := validateParticipant(name, p); err != nil {
+			return err
 		}
-		if name == "self" {
-			return errors.New(`participant "self": that is the local identity; pick another name`)
-		}
-		if p.Permission != "" && p.Permission != "read_only" && p.Permission != "write" {
-			return fmt.Errorf("participant %q: permission must be \"read_only\" or \"write\", got %q", name, p.Permission)
-		}
-		if p.Harness == "" && p.Spec == nil {
-			return fmt.Errorf("participant %q: set a harness or an inline spec", name)
-		}
-		if p.Harness == "" && p.Spec != nil && p.Spec.Bin == "" {
-			return fmt.Errorf("participant %q: an inline spec needs a \"bin\"", name)
-		}
-		if p.Harness != "" {
-			if _, ok := harness.Known(p.Harness); !ok {
-				return fmt.Errorf("participant %q: unknown harness %q (known: %s)", name, p.Harness, strings.Join(harness.Names(), ", "))
-			}
+	}
+	return nil
+}
+
+//nolint:cyclop // one branch per invalid participant field.
+func validateParticipant(name string, p Participant) error {
+	if name == "" || strings.TrimSpace(name) != name || strings.ContainsRune(name, ',') || strings.ContainsAny(name, "\x00\n\r\t") {
+		return fmt.Errorf("participant %q: a name cannot be empty, start or end with a space, or contain a comma, newline or tab (the chain is comma-separated)", name)
+	}
+	if name == "self" {
+		return errors.New(`participant "self": that is the local identity; pick another name`)
+	}
+	if p.Permission != "" && p.Permission != "read_only" && p.Permission != "write" {
+		return fmt.Errorf("participant %q: permission must be \"read_only\" or \"write\", got %q", name, p.Permission)
+	}
+	if p.SessionScope != "" && p.SessionScope != "conversation" && p.SessionScope != "directory" {
+		return fmt.Errorf("participant %q: session_scope must be \"conversation\" or \"directory\", got %q", name, p.SessionScope)
+	}
+	if p.Harness == "" && p.Spec == nil {
+		return fmt.Errorf("participant %q: set a harness or an inline spec", name)
+	}
+	if p.Harness == "" && p.Spec != nil && p.Spec.Bin == "" {
+		return fmt.Errorf("participant %q: an inline spec needs a \"bin\"", name)
+	}
+	if p.Harness != "" {
+		if _, ok := harness.Known(p.Harness); !ok {
+			return fmt.Errorf("participant %q: unknown harness %q (known: %s)", name, p.Harness, strings.Join(harness.Names(), ", "))
 		}
 	}
 	return nil
@@ -358,12 +370,17 @@ func (c Config) Spec(name string) (harness.Spec, Participant, error) {
 	if s.Output == "" {
 		s.Output = "text"
 	}
+	if len(p.Args) > 0 && (p.Spec == nil || p.Spec.ReadOnlyNote == "") {
+		s.ReadOnlyNote = "custom args, unverified"
+	}
 	return s, p, nil
 }
 
 func (p Participant) ReadOnly() bool { return p.Permission != "write" }
 
 // merge lets an inline spec add flags without retyping the whole harness spec.
+//
+//nolint:cyclop // one branch per Spec field that an inline spec can override.
 func merge(base, over harness.Spec) harness.Spec {
 	if over.Bin != "" {
 		base.Bin = over.Bin
@@ -407,7 +424,29 @@ func merge(base, over harness.Spec) harness.Spec {
 	if over.ModelKeysPath != "" {
 		base.ModelKeysPath = over.ModelKeysPath
 	}
-	return mergeFlagArgs(base, over)
+	if over.SessionModelArgs != nil {
+		base.SessionModelArgs = over.SessionModelArgs
+	}
+	if over.SessionModelPath != "" {
+		base.SessionModelPath = over.SessionModelPath
+	}
+	if over.SessionModelProviderPath != "" {
+		base.SessionModelProviderPath = over.SessionModelProviderPath
+	}
+	if over.Verified {
+		base.Verified = true
+	}
+	if over.Notes != "" {
+		base.Notes = over.Notes
+	}
+	changedReadOnly := over.Bin != "" || len(over.Start) > 0 || len(over.Continue) > 0 || over.ReadOnlyArgs != nil || over.ReadOnlyEnv != nil
+	base = mergeFlagArgs(base, over)
+	if over.ReadOnlyNote != "" {
+		base.ReadOnlyNote = over.ReadOnlyNote
+	} else if changedReadOnly {
+		base.ReadOnlyNote = "custom flags, unverified"
+	}
+	return base
 }
 
 // mergeFlagArgs lets a participant replace the flag lists of its harness spec.
@@ -417,6 +456,15 @@ func mergeFlagArgs(base, over harness.Spec) harness.Spec {
 	}
 	if over.OutputUsagePath != "" {
 		base.OutputUsagePath = over.OutputUsagePath
+	}
+	if over.CacheReadUsagePath != "" {
+		base.CacheReadUsagePath = over.CacheReadUsagePath
+	}
+	if over.CacheWriteUsagePath != "" {
+		base.CacheWriteUsagePath = over.CacheWriteUsagePath
+	}
+	if over.CostCumulative {
+		base.CostCumulative = true
 	}
 	if over.ErrorHints != nil {
 		base.ErrorHints = over.ErrorHints
@@ -441,6 +489,9 @@ func mergeFlagArgs(base, over harness.Spec) harness.Spec {
 	}
 	if over.WriteArgs != nil {
 		base.WriteArgs = over.WriteArgs
+	}
+	if over.ReadOnlyEnv != nil {
+		base.ReadOnlyEnv = over.ReadOnlyEnv
 	}
 	return base
 }

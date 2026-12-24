@@ -98,12 +98,45 @@ type Spec struct {
 	Efforts    []string `json:"efforts,omitempty"`
 	// ModelsArgs is the argv that makes the CLI print the models it accepts.
 	// parley shows that output untouched; it never parses model ids.
-	ModelsArgs   []string `json:"models_args,omitempty"`
-	ReadOnlyArgs []string `json:"read_only_args,omitempty"`
-	WriteArgs    []string `json:"write_args,omitempty"`
+	ModelsArgs   []string          `json:"models_args,omitempty"`
+	ReadOnlyArgs []string          `json:"read_only_args,omitempty"`
+	WriteArgs    []string          `json:"write_args,omitempty"`
+	ReadOnlyEnv  map[string]string `json:"read_only_env,omitempty"`
+	ReadOnlyNote string            `json:"read_only_note,omitempty"`
 
 	Verified bool   `json:"verified,omitempty"`
 	Notes    string `json:"notes,omitempty"`
+}
+
+func (s Spec) MarshalJSON() ([]byte, error) {
+	type plain Spec
+	raw, err := json.Marshal(plain(s))
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	keepEmptySlice := map[string][]string{
+		"start": s.Start, "continue": s.Continue, "session_model_args": s.SessionModelArgs,
+		"model_args": s.ModelArgs, "effort_args": s.EffortArgs, "efforts": s.Efforts,
+		"models_args": s.ModelsArgs, "read_only_args": s.ReadOnlyArgs, "write_args": s.WriteArgs,
+	}
+	for name, list := range keepEmptySlice {
+		if list != nil && len(list) == 0 {
+			fields[name] = json.RawMessage("[]")
+		}
+	}
+	keepEmptyMap := map[string]map[string]string{
+		"error_hints": s.ErrorHints, "error_kinds": s.ErrorKinds, "read_only_env": s.ReadOnlyEnv,
+	}
+	for name, m := range keepEmptyMap {
+		if m != nil && len(m) == 0 {
+			fields[name] = json.RawMessage("{}")
+		}
+	}
+	return json.Marshal(fields)
 }
 
 // EnforcesReadOnly reports whether the spec has a flag that stops the harness
@@ -127,6 +160,8 @@ func Names() []string {
 	return []string{"claude", "opencode", "codex", "cursor", "pi", "hermes", "omp"}
 }
 
+const opencodeReadOnlyConfig = `{"agents":{"parley-readonly":{"mode":"primary","permissions":[{"action":"*","resource":"*","effect":"deny"},{"action":"read","resource":"*","effect":"allow"},{"action":"grep","resource":"*","effect":"allow"},{"action":"glob","resource":"*","effect":"allow"},{"action":"read","resource":"*.env","effect":"deny"},{"action":"read","resource":"*.env.*","effect":"deny"}]}}}`
+
 var profiles = map[string]Spec{
 	"claude": {
 		Bin: "claude",
@@ -148,7 +183,8 @@ var profiles = map[string]Spec{
 		CacheWriteUsagePath: "usage.cache_creation_input_tokens",
 		ModelKeysPath:       "modelUsage",
 		ModelArgs:           []string{"--model", "{model}"},
-		ReadOnlyArgs:        []string{"--permission-mode", "plan", "--disallowedTools", "Write,Edit,MultiEdit,NotebookEdit"},
+		ReadOnlyArgs:        []string{"--permission-mode", "plan", "--tools", "Read,Grep,Glob", "--strict-mcp-config"},
+		ReadOnlyNote:        "no edit, shell or MCP tools; canary passed 2026-12-24, hooks unverified",
 		ErrorKinds: map[string]string{
 			"usage limit":                        "quota",
 			"credit balance":                     "quota",
@@ -164,8 +200,8 @@ var profiles = map[string]Spec{
 		Bin: "opencode",
 		// Verified against opencode 2.1.4: --format json emits NDJSON events
 		// carrying sessionID and parts.
-		Start:            []string{"run", "--format", "json"},
-		Continue:         []string{"run", "--session", "{session}", "--format", "json"},
+		Start:            []string{"run", "--standalone", "--format", "json"},
+		Continue:         []string{"run", "--standalone", "--session", "{session}", "--format", "json"},
 		Prompt:           "arg",
 		Session:          "output:sessionID",
 		Output:           "jsonl",
@@ -182,9 +218,11 @@ var profiles = map[string]Spec{
 		SessionModelArgs:         []string{"session", "export", "{session}"},
 		SessionModelPath:         "messages[].model.id",
 		SessionModelProviderPath: "messages[].model.providerID",
-		ReadOnlyArgs:             []string{"--agent", "plan"},
+		ReadOnlyArgs:             []string{"--agent", "parley-readonly"},
+		ReadOnlyEnv:              map[string]string{"OPENCODE_CONFIG_CONTENT": opencodeReadOnlyConfig},
+		ReadOnlyNote:             "no edit, shell or MCP tools; canary passed 2026-12-24",
 		Verified:                 true,
-		Notes:                    "no MCP server mode; expose through the CLI or the v2 HTTP API",
+		Notes:                    "standalone run keeps PARLEY_* in the parley mcp child and kills its tree on cancel; no MCP server mode",
 	},
 	"codex": {
 		Bin:              "codex",
@@ -204,6 +242,7 @@ var profiles = map[string]Spec{
 		// `exec resume` has no --sandbox flag; the config override works on
 		// both `exec` and `exec resume`.
 		ReadOnlyArgs: []string{"-c", `sandbox_mode="read-only"`},
+		ReadOnlyNote: "filesystem writes blocked by the sandbox; MCP not covered",
 		Verified:     true,
 		Notes:        "verified against codex-cli 0.163.0: thread.started carries thread_id, item.completed/agent_message the text, and exec resume keeps the thread; the turn.failed event was not forced",
 	},
@@ -228,6 +267,7 @@ var profiles = map[string]Spec{
 		ModelArgs:    []string{"--model", "{model}"},
 		ModelsArgs:   []string{"--list-models"},
 		ReadOnlyArgs: []string{"--mode", "plan"},
+		ReadOnlyNote: "no edit; shell unverified",
 		Verified:     true,
 		Notes:        "verified against 2026.10.19-6bbf2c4: result carries the text, session_id the session, --resume keeps it, --mode plan is accepted; the working directory must be trusted or the CLI refuses to start with \"Workspace Trust Required\": run `cursor-agent` there once and accept, or give the participant \"args\": [\"--trust\"] (parley never adds --trust itself)",
 	},
@@ -251,6 +291,7 @@ var profiles = map[string]Spec{
 		ModelArgs:        []string{"--model", "{model}"},
 		ModelsArgs:       []string{"--list-models"},
 		ReadOnlyArgs:     []string{"--no-tools"},
+		ReadOnlyNote:     "no tools (unverified)",
 		Verified:         false,
 		Notes:            "flags and the error shape verified against pi 1.3.0 (a 401 arrives as turn_end with stopReason error and exit 0); the success shape (assistant content[] of text parts) comes from pi's docs/message-types.md because every provider on the probing machine was failing, so it has not been seen live",
 	},
@@ -271,6 +312,7 @@ var profiles = map[string]Spec{
 		// file writes or a terminal. It also has no file reads: the file
 		// toolset bundles read_file with write_file and patch.
 		ReadOnlyArgs: []string{"-t", "safe"},
+		ReadOnlyNote: "no files (unverified)",
 		Verified:     true,
 		Notes:        "verified against hermes 0.21.4: stream-json result event carries text, session_id and error, --resume keeps the conversation; read-only (-t safe) cannot read files, so override read_only_args per participant if a reviewer must see the repo",
 	},
@@ -292,6 +334,7 @@ var profiles = map[string]Spec{
 		CostPath:         "message.usage.cost.total",
 		ModelArgs:        []string{"--model", "{model}"},
 		ReadOnlyArgs:     []string{"--no-tools"},
+		ReadOnlyNote:     "no tools (unverified)",
 		Verified:         false,
 		Notes:            "verified against omp 18.13.0 only as far as the session header (its id) and the error shape (turn_end with stopReason error, exit 1) go; the success shape is assumed to match pi's because the provider was returning 429, and --resume with that id was not exercised on a successful turn",
 	},

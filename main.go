@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -29,6 +30,39 @@ import (
 
 // version is set at build time with -ldflags "-X main.version=vX.Y.Z".
 var version = "dev"
+
+func cleanBuildVersion(v string) string {
+	if v == "" || v == "(devel)" || strings.Contains(v, "+") || strings.Contains(v, "-0.") {
+		return "dev"
+	}
+	parts := strings.Split(strings.TrimPrefix(v, "v"), ".")
+	if len(parts) < 1 || len(parts) > 3 {
+		return "dev"
+	}
+	for _, part := range parts {
+		if part == "" {
+			return "dev"
+		}
+		for _, r := range part {
+			if r < '0' || r > '9' {
+				return "dev"
+			}
+		}
+	}
+	return v
+}
+
+func resolvedVersion() string {
+	if version != "dev" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		if v := cleanBuildVersion(info.Main.Version); v != "dev" {
+			return v
+		}
+	}
+	return "dev"
+}
 
 // exitCode is an error that asks main to exit with a child's status.
 type exitCode int
@@ -57,7 +91,7 @@ func run(args []string) error {
 	}
 	switch args[0] {
 	case "version", "-v", "--version":
-		fmt.Println("parley " + version)
+		fmt.Println("parley " + resolvedVersion())
 		return nil
 	case "help", "-h", "--help":
 		usage()
@@ -118,7 +152,7 @@ func usage() {
   parley read <id> [--tail N | --offset N] [--limit N] [--json]
   parley close <id> [--note <text>]
   parley cancel <id>         # stop the turns running in a conversation
-  parley list [--limit 20]
+  parley list [--limit 20] [--all] [dir]
   parley participants [--json]
   parley live <list|check|ask> ...  # ask a live hc/herdr session (needs parley-live; not send)
   parley participant add <name> --harness <h> [--model <id>] [--arg <flag>]... [--dir <path>] [--permission read_only|write] [--spec <file>]
@@ -156,6 +190,13 @@ func openEngine() (*core.Engine, error) {
 	return core.New(cfg, st), nil
 }
 
+func normalizeMCPError(err error) error {
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
 func cmdMCP() error {
 	e, err := openEngine()
 	if err != nil {
@@ -165,7 +206,7 @@ func cmdMCP() error {
 	// A signal ends the server and, through the context, any harness it runs.
 	ctx, stop := signalContext()
 	defer stop()
-	return mcp.New(e, version).Serve(ctx, os.Stdin, os.Stdout, os.Stderr)
+	return normalizeMCPError(mcp.New(e, resolvedVersion()).Serve(ctx, os.Stdin, os.Stdout, os.Stderr))
 }
 
 type localIdentity struct {
@@ -684,8 +725,9 @@ func cmdCancel(args []string) error {
 func cmdList(args []string) error {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	limit := fs.Int("limit", 20, "how many")
+	all := fs.Bool("all", false, "list conversations from every directory")
 	asJSON := fs.Bool("json", false, "JSON output")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlagsFirst(fs, args); err != nil {
 		return err
 	}
 	e, err := openEngine()
@@ -694,10 +736,21 @@ func cmdList(args []string) error {
 	}
 	defer func() { _ = e.Shutdown() }()
 	dir := ""
+	if fs.NArg() > 1 {
+		return errors.New("usage: parley list [--limit N] [--all] [dir]")
+	}
 	if fs.NArg() > 0 {
 		dir = fs.Arg(0)
 	}
-	list, err := e.List(context.Background(), dir, *limit)
+	if *all && dir != "" {
+		return errors.New("use either --all or a directory, not both")
+	}
+	var list []store.Conversation
+	if *all {
+		list, err = e.ListAll(context.Background(), *limit)
+	} else {
+		list, err = e.List(context.Background(), dir, *limit)
+	}
 	if err != nil {
 		return err
 	}
@@ -870,18 +923,19 @@ func cmdUpdate(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
+	current := resolvedVersion()
 	client := update.New("lucasvidela94", "parley")
 	rel, err := client.Latest(ctx)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("current %s · latest %s\n", version, rel.Tag)
+	fmt.Printf("current %s · latest %s\n", current, rel.Tag)
 
-	if version == "dev" && !*force {
+	if current == "dev" && !*force {
 		fmt.Println("development build; run with --force to replace it")
 		return nil
 	}
-	if !update.IsNewer(version, rel.Tag) {
+	if !update.IsNewer(current, rel.Tag) {
 		fmt.Println("already up to date")
 		return nil
 	}
@@ -1081,16 +1135,24 @@ func cmdProbe(args []string) error {
 // --- setup helpers ---------------------------------------------------------
 
 func opencodeConfigPath() string {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		dir = filepath.Join(os.Getenv("HOME"), ".config")
+	dir := os.Getenv("XDG_CONFIG_HOME")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			home = os.Getenv("HOME")
+		}
+		dir = filepath.Join(home, ".config")
 	}
 	return filepath.Join(dir, "opencode", "opencode.json")
 }
 
 func patchOpencode(path, exe string) error {
-	info, statErr := os.Stat(path)
-	raw, err := os.ReadFile(path)
+	target := path
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		target = resolved
+	}
+	info, statErr := os.Stat(target)
+	raw, err := os.ReadFile(target)
 	existed := err == nil
 	if os.IsNotExist(err) {
 		raw = []byte("{}\n")
@@ -1104,7 +1166,7 @@ func patchOpencode(path, exe string) error {
 		return fmt.Errorf("the config has a format I cannot touch without breaking it: %w", err)
 	}
 	if existed {
-		if err := os.WriteFile(path+".bak", raw, 0o600); err != nil { //nolint:gosec // fixed path under the user config dir
+		if err := writeBackup(target, raw); err != nil {
 			return err
 		}
 	}
@@ -1118,12 +1180,21 @@ func patchOpencode(path, exe string) error {
 		servers = map[string]any{}
 		mcpSection["servers"] = servers
 	}
-	servers["parley"] = map[string]any{
-		"type":        "local",
-		"command":     []any{exe, "mcp"},
-		"environment": map[string]any{"PARLEY_IDENTITY": "opencode"},
-		"timeout":     600000,
+	entry, _ := servers["parley"].(map[string]any)
+	if entry == nil {
+		entry = map[string]any{"timeout": 600000}
 	}
+	entry["type"] = "local"
+	entry["command"] = []any{exe, "mcp"}
+	env, _ := entry["environment"].(map[string]any)
+	if env == nil {
+		env = map[string]any{}
+	}
+	if _, ok := env["PARLEY_IDENTITY"]; !ok {
+		env["PARLEY_IDENTITY"] = "opencode"
+	}
+	entry["environment"] = env
+	servers["parley"] = entry
 	out, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
@@ -1132,8 +1203,50 @@ func patchOpencode(path, exe string) error {
 	if statErr == nil {
 		mode = info.Mode().Perm() // keep the mode of the file the user already owns
 	}
-	return os.WriteFile(path, append(out, '\n'), mode) //nolint:gosec // preserving the user's own file mode
+	return writeFileAtomic(target, append(out, '\n'), mode)
+}
 
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".parley-tmp-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer func() { _ = os.Remove(name) }()
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
+}
+
+func writeBackup(path string, raw []byte) error {
+	target := path + ".bak"
+	if _, err := os.Stat(target); err == nil {
+		base := path + ".bak-" + time.Now().UTC().Format("20060102-150405")
+		target = base
+		for i := 1; ; i++ {
+			if _, err := os.Stat(target); os.IsNotExist(err) {
+				break
+			}
+			target = fmt.Sprintf("%s-%d", base, i)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return writeFileAtomic(target, raw, 0o600)
 }
 
 func sortedNames(m map[string]config.Participant) []string {
