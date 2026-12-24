@@ -5,6 +5,42 @@ and versions follow [Semantic Versioning](https://semver.org/) (before 1.0, a mi
 behaviour). Dates are UTC, as GitHub shows them. Issue numbers refer to
 [lucasvidela94/parley](https://github.com/lucasvidela94/parley/issues).
 
+## [0.14.0] - 2026-12-24
+
+### Fixed
+
+- **Read-only claims now match what each flag blocks.** OpenCode runs `--standalone` with a
+  deny-by-default `parley-readonly` agent (`read_only_env`), Claude exposes only
+  `Read,Grep,Glob` with `--strict-mcp-config`; `participants` prints a per-harness
+  `read_only_note` instead of a blanket promise.
+- **Session scope defaults to the conversation**, so independent conversations cannot resume
+  each other's harness session; `session_scope: "directory"` restores the legacy behaviour.
+- **Questions and replies are recorded with a role**, so `opencode` asking participant
+  `opencode` stays distinguishable in `read` and `usage`; nested callers use
+  `PARLEY_PARTICIPANT`. Older rows are backfilled once.
+- **MCP server handles requests concurrently**, answers `ping` mid-turn, honours
+  `notifications/cancelled`, cancels turns on stdin EOF, and validates argument types.
+- **OpenCode runs standalone** so `PARLEY_CHAIN`/`PARLEY_DEPTH` reach its MCP child and
+  cancellation kills the process tree; prompts too large for argv are refused before spending.
+- **`setup --write` preserves existing OpenCode `parley` settings**, keeps the first `.bak`,
+  and uses the XDG config path; `config.merge` copies every spec field; empty
+  `read_only_args: []` survives save/load.
+- **Store files are private** (`0700` for the default/created dir only, `0600` DB);
+  history truncation keeps valid UTF-8 and whole messages; Windows updater selects `.zip` by
+  release asset name; OpenCode error events keep their event body; `go install` resolves clean
+  tagged versions from build info and treats dirty/pseudo builds as dev; role migration is
+  transactional and retries after an interruption; `setup` rotates backups and writes atomically.
+- `list` defaults to the current directory and has `--all` (`all=true` over MCP); null
+  optional MCP fields are treated as absent; a quick MCP request followed by EOF is allowed to
+  finish before turns are cancelled; free-form read-only overrides show `custom flags/args,
+  unverified`.
+
+### Changed
+
+- `live_list`/`live_ask` are listed only when `parley-live` is executable.
+- Skill and docs updated for per-harness read-only scope, session scope, roles, prompt limits
+  and MCP concurrency. OpenCode and Claude read-only canary turns passed on 2026-12-24.
+
 ## [0.13.0] - 2026-12-05
 
 ### Added
@@ -447,6 +483,7 @@ First release.
 - A usage skill for agent-to-agent workflows, installed by `parley setup`.
 - Self-update from GitHub releases with sha256 verification.
 
+[0.14.0]: https://github.com/lucasvidela94/parley/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/lucasvidela94/parley/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/lucasvidela94/parley/compare/v0.11.2...v0.12.0
 [0.11.2]: https://github.com/lucasvidela94/parley/compare/v0.11.1...v0.11.2
